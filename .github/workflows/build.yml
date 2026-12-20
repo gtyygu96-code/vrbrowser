@@ -93,6 +93,8 @@ jobs:
 
           import android.Manifest
           import android.content.pm.ActivityInfo
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
           import android.content.pm.PackageManager
           import android.os.Bundle
           import android.os.SystemClock
@@ -125,15 +127,22 @@ jobs:
 
           class MainActivity : AppCompatActivity() {
 
-              // غيّر هذا الرابط إلى الموقع الذي تريد فتحه
-              private val HOME_URL = "https://www.google.com"
+              // كل رابط في هذه القائمة = شاشة مستقلة. أضف أو احذف روابط كما تشاء
+              // (يفضل من 1 إلى 3 شاشات)
+              private val URLS = listOf(
+                  "https://www.youtube.com",
+                  "https://www.google.com",
+                  "https://www.wikipedia.org"
+              )
 
-              private lateinit var web: WebView
+              private lateinit var webs: List<WebView>
               private lateinit var stereo: StereoLayout
               private lateinit var landmarker: HandLandmarker
               private lateinit var executor: ExecutorService
 
               private var touching = false
+              private var touchPanel = 0
+              private var mode = 0   // 0 لا شيء، 1 نقر داخل الشاشة، 2 تحريك، 3 تغيير حجم
               private var downTime = 0L
               private var sx = 0.5f
               private var sy = 0.5f
@@ -154,14 +163,16 @@ jobs:
                           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                   }
 
-                  web = WebView(this).apply {
-                      settings.javaScriptEnabled = true
-                      settings.domStorageEnabled = true
-                      settings.mediaPlaybackRequiresUserGesture = false
-                      webViewClient = WebViewClient()
-                      loadUrl(HOME_URL)
+                  webs = URLS.map { url ->
+                      WebView(this).apply {
+                          settings.javaScriptEnabled = true
+                          settings.domStorageEnabled = true
+                          settings.mediaPlaybackRequiresUserGesture = false
+                          webViewClient = WebViewClient()
+                          loadUrl(url)
+                      }
                   }
-                  stereo = StereoLayout(this, web)
+                  stereo = StereoLayout(this, webs)
                   setContentView(stereo)
 
                   executor = Executors.newSingleThreadExecutor()
@@ -202,7 +213,12 @@ jobs:
 
               private fun analyze(proxy: ImageProxy) {
                   try {
-                      val mpImage = BitmapImageBuilder(proxy.toBitmap()).build()
+                      val raw = proxy.toBitmap()
+                      // صورة الكاميرا الحقيقية كخلفية (بعد تدويرها لتناسب الشاشة)
+                      val m = Matrix()
+                      m.postRotate(proxy.imageInfo.rotationDegrees.toFloat())
+                      stereo.frame = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, false)
+                      val mpImage = BitmapImageBuilder(raw).build()
                       val options = ImageProcessingOptions.builder()
                           .setRotationDegrees(proxy.imageInfo.rotationDegrees)
                           .build()
@@ -216,10 +232,10 @@ jobs:
                   }
               }
 
-              // تحويل اليد إلى مؤشر ولمسات على الصفحة
+              // تحويل اليد إلى مؤشر ولمسات على الشاشة المختارة
               private fun onHand(hand: List<NormalizedLandmark>?) {
                   if (hand == null) {
-                      if (touching) { sendTouch(MotionEvent.ACTION_UP); touching = false }
+                      releaseTouch()
                       stereo.cursorX = -1f
                       stereo.pinching = false
                       return
@@ -237,8 +253,8 @@ jobs:
                   // المؤشر عند منتصف الإبهام والسبابة حتى لا يقفز عند القرص
                   val mx = (tip.x() + thumb.x()) / 2f
                   val my = (tip.y() + thumb.y()) / 2f
-                  val tx = ((mx - 0.15f) / 0.7f).coerceIn(0f, 1f)
-                  val ty = ((my - 0.15f) / 0.7f).coerceIn(0f, 1f)
+                  val tx = ((mx - 0.1f) / 0.8f).coerceIn(0f, 1f)
+                  val ty = ((my - 0.1f) / 0.8f).coerceIn(0f, 1f)
                   sx += (tx - sx) * 0.5f     // تنعيم
                   sy += (ty - sy) * 0.5f
 
@@ -246,27 +262,58 @@ jobs:
                   stereo.cursorY = sy
                   stereo.pinching = pinch
 
-                  if (pinch && !touching) { touching = true; sendTouch(MotionEvent.ACTION_DOWN) }
-                  else if (pinch && touching) sendTouch(MotionEvent.ACTION_MOVE)
-                  else if (!pinch && touching) { touching = false; sendTouch(MotionEvent.ACTION_UP) }
+                  val hit = stereo.hitTest(sx, sy)
+                  if (!touching && hit != null) stereo.activeIndex = hit.index
+
+                  if (pinch && !touching) {
+                      if (hit != null) {
+                          touching = true
+                          touchPanel = hit.index
+                          stereo.bringToFront(hit.index)
+                          when (hit.zone) {
+                              StereoLayout.Zone.CONTENT -> { mode = 1; sendTouch(MotionEvent.ACTION_DOWN) }
+                              StereoLayout.Zone.BAR -> { mode = 2; stereo.beginDrag(hit.index, sx, sy) }
+                              StereoLayout.Zone.CORNER -> { mode = 3; stereo.beginResize(hit.index) }
+                          }
+                      }
+                  } else if (pinch && touching) {
+                      when (mode) {
+                          1 -> sendTouch(MotionEvent.ACTION_MOVE)
+                          2 -> stereo.dragTo(sx, sy)
+                          3 -> stereo.resizeTo(sx, sy)
+                      }
+                  } else if (!pinch && touching) {
+                      releaseTouch()
+                  }
+              }
+
+              private fun releaseTouch() {
+                  if (!touching) return
+                  when (mode) {
+                      1 -> sendTouch(MotionEvent.ACTION_UP)
+                      2 -> stereo.endDrag()
+                      3 -> stereo.endResize()
+                  }
+                  touching = false
+                  mode = 0
               }
 
               private fun sendTouch(action: Int) {
+                  val (x, y) = stereo.toLocal(touchPanel, sx, sy)
                   val now = SystemClock.uptimeMillis()
                   if (action == MotionEvent.ACTION_DOWN) downTime = now
-                  val x = sx * web.width
-                  val y = sy * web.height
                   val ev = MotionEvent.obtain(downTime, now, action, x, y, 0)
                   ev.source = InputDevice.SOURCE_TOUCHSCREEN
-                  web.dispatchTouchEvent(ev)
+                  webs[touchPanel].dispatchTouchEvent(ev)
                   ev.recycle()
               }
 
-              // زر خفض الصوت = رجوع، زر رفع الصوت = الصفحة الرئيسية
+              // خفض الصوت = رجوع في الشاشة النشطة، رفع الصوت = إعادة الشاشة النشطة لرابطها الأصلي
               override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+                  val i = stereo.activeIndex
                   return when (keyCode) {
-                      KeyEvent.KEYCODE_VOLUME_DOWN -> { if (web.canGoBack()) web.goBack(); true }
-                      KeyEvent.KEYCODE_VOLUME_UP -> { web.loadUrl(HOME_URL); true }
+                      KeyEvent.KEYCODE_VOLUME_DOWN -> { if (webs[i].canGoBack()) webs[i].goBack(); true }
+                      KeyEvent.KEYCODE_VOLUME_UP -> { webs[i].loadUrl(URLS[i]); true }
                       else -> super.onKeyDown(keyCode, event)
                   }
               }
@@ -286,67 +333,254 @@ jobs:
           import android.graphics.Canvas
           import android.graphics.Color
           import android.graphics.Paint
+          import android.graphics.Rect
+          import android.graphics.RectF
           import android.view.ViewGroup
           import android.webkit.WebView
 
           /**
-           * يعرض المتصفح (WebView) مرتين: عين يسرى + عين يمنى.
-           * المتصفح نفسه يأخذ نصف عرض الشاشة، ثم نرسم صورته مرتين.
+           * عدة شاشات (WebView) تطفو فوق صورة الكاميرا الحقيقية، لكل عين نسخة.
+           * - الشريط العلوي لكل شاشة: اقرص عليه واسحب لتحريك الشاشة.
+           * - المربع في الزاوية السفلى اليمنى: اقرص واسحب لتغيير الحجم.
+           * - داخل الشاشة: القرص = نقر / تمرير.
            */
-          class StereoLayout(context: Context, val web: WebView) : ViewGroup(context) {
+          class StereoLayout(context: Context, val webs: List<WebView>) : ViewGroup(context) {
 
-              // موضع المؤشر داخل عين واحدة (0..1). القيمة السالبة = المؤشر مخفي
+              // إبعاد الشاشات بصريًا: زيادة الرقم = تبدو أبعد
+              var separationPx = 12f
+
+              // موضع المؤشر داخل العين (0..1). القيمة السالبة = المؤشر مخفي
               var cursorX = -1f
               var cursorY = -1f
               var pinching = false
 
-              private var bmp: Bitmap? = null
-              private var bmpCanvas: Canvas? = null
+              // الشاشة النشطة (يظهر حولها إطار)
+              var activeIndex = 0
+
+              // آخر صورة من الكاميرا (تتحدث من خيط الكاميرا)
+              @Volatile
+              var frame: Bitmap? = null
+
+              enum class Zone { CONTENT, BAR, CORNER }
+              data class Hit(val index: Int, val zone: Zone)
+
+              class Panel(var x: Float, var y: Float, var w: Float, var h: Float) {
+                  var cw = w.toInt()   // حجم صفحة الويب الفعلي
+                  var ch = h.toInt()
+              }
+
+              private val BAR = 44f       // ارتفاع شريط التحريك
+              private val CORNER = 60f    // حجم منطقة تغيير الحجم
+
+              private val panels = ArrayList<Panel>()
+              private val order = ArrayList<Int>()   // ترتيب الرسم: الأخير = الأمامي
+              private val bitmaps = arrayOfNulls<Bitmap>(webs.size)
+              private val canvases = arrayOfNulls<Canvas>(webs.size)
+
               private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val barPaint = Paint().apply { color = Color.argb(230, 30, 30, 30) }
+              private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.LTGRAY
+                  strokeWidth = 4f
+              }
+              private val handlePaint = Paint().apply { color = Color.CYAN }
+              private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+                  color = Color.CYAN
+              }
+
+              private var dragIdx = -1
+              private var offX = 0f
+              private var offY = 0f
+              private var resIdx = -1
 
               init {
-                  addView(web)
+                  webs.forEach { addView(it) }
                   setWillNotDraw(false)
                   setBackgroundColor(Color.BLACK)
               }
 
+              private fun initPanels(eyeW: Float, eyeH: Float) {
+                  if (panels.isNotEmpty() || eyeW <= 0f) return
+                  val n = webs.size
+                  val totalW = eyeW * 0.92f
+                  val gap = 12f
+                  val pw = (totalW - gap * (n - 1)) / n
+                  val ph = eyeH * 0.55f
+                  val left0 = (eyeW - totalW) / 2f
+                  val top = (eyeH - ph - BAR) / 2f
+                  for (i in 0 until n) {
+                      panels.add(Panel(left0 + i * (pw + gap), top, pw, ph))
+                      order.add(i)
+                  }
+              }
+
+              // ---------- تفاعل اليد ----------
+
+              fun hitTest(nx: Float, ny: Float): Hit? {
+                  val ex = nx * width / 2f
+                  val ey = ny * height
+                  for (k in order.indices.reversed()) {
+                      val i = order[k]
+                      val p = panels.getOrNull(i) ?: continue
+                      val left = p.x
+                      val top = p.y
+                      val right = p.x + p.w
+                      val bottom = p.y + BAR + p.h
+                      if (ex < left || ex > right || ey < top || ey > bottom) continue
+                      return when {
+                          ex > right - CORNER && ey > bottom - CORNER -> Hit(i, Zone.CORNER)
+                          ey < top + BAR -> Hit(i, Zone.BAR)
+                          else -> Hit(i, Zone.CONTENT)
+                      }
+                  }
+                  return null
+              }
+
+              fun toLocal(index: Int, nx: Float, ny: Float): Pair<Float, Float> {
+                  val p = panels[index]
+                  return Pair(nx * width / 2f - p.x, ny * height - (p.y + BAR))
+              }
+
+              fun bringToFront(i: Int) {
+                  order.remove(i)
+                  order.add(i)
+                  activeIndex = i
+              }
+
+              fun beginDrag(i: Int, nx: Float, ny: Float) {
+                  dragIdx = i
+                  offX = nx * width / 2f - panels[i].x
+                  offY = ny * height - panels[i].y
+              }
+
+              fun dragTo(nx: Float, ny: Float) {
+                  val p = panels.getOrNull(dragIdx) ?: return
+                  val eyeW = width / 2f
+                  p.x = (nx * eyeW - offX).coerceIn(-p.w * 0.5f, eyeW - p.w * 0.5f)
+                  p.y = (ny * height - offY).coerceIn(0f, height - BAR)
+              }
+
+              fun endDrag() { dragIdx = -1 }
+
+              fun beginResize(i: Int) { resIdx = i }
+
+              fun resizeTo(nx: Float, ny: Float) {
+                  val p = panels.getOrNull(resIdx) ?: return
+                  p.w = (nx * width / 2f - p.x).coerceAtLeast(160f)
+                  p.h = (ny * height - p.y - BAR).coerceAtLeast(120f)
+              }
+
+              fun endResize() {
+                  val p = panels.getOrNull(resIdx)
+                  resIdx = -1
+                  if (p != null) {
+                      p.cw = p.w.toInt()
+                      p.ch = p.h.toInt()
+                      requestLayout()   // تحديث حجم صفحة الويب بعد الانتهاء
+                  }
+              }
+
+              // ---------- القياس والرسم ----------
+
               override fun onMeasure(widthSpec: Int, heightSpec: Int) {
                   val w = MeasureSpec.getSize(widthSpec)
                   val h = MeasureSpec.getSize(heightSpec)
-                  web.measure(
-                      MeasureSpec.makeMeasureSpec(w / 2, MeasureSpec.EXACTLY),
-                      MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
-                  )
+                  initPanels(w / 2f, h.toFloat())
+                  webs.forEachIndexed { i, v ->
+                      val p = panels.getOrNull(i)
+                      val pw = (p?.cw ?: 100).coerceAtLeast(100)
+                      val ph = (p?.ch ?: 100).coerceAtLeast(100)
+                      v.measure(
+                          MeasureSpec.makeMeasureSpec(pw, MeasureSpec.EXACTLY),
+                          MeasureSpec.makeMeasureSpec(ph, MeasureSpec.EXACTLY)
+                      )
+                  }
                   setMeasuredDimension(w, h)
               }
 
               override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-                  web.layout(0, 0, (r - l) / 2, b - t)
+                  webs.forEachIndexed { i, v ->
+                      val p = panels.getOrNull(i)
+                      val pw = (p?.cw ?: 100).coerceAtLeast(100)
+                      val ph = (p?.ch ?: 100).coerceAtLeast(100)
+                      v.layout(0, 0, pw, ph)
+                  }
               }
 
-              // لا نرسم المتصفح مباشرة، بل ننسخه إلى صورة ثم نرسمها مرتين
               override fun dispatchDraw(canvas: Canvas) {
-                  val bw = width / 2
-                  val bh = height
-                  if (bw <= 0 || bh <= 0) return
+                  val bw = width / 2f
+                  val bh = height.toFloat()
+                  if (bw <= 0f || bh <= 0f || panels.size != webs.size) return
 
-                  if (bmp == null || bmp!!.width != bw || bmp!!.height != bh) {
-                      bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-                      bmpCanvas = Canvas(bmp!!)
+                  // نسخ صفحات الويب إلى صور
+                  for (i in webs.indices) {
+                      val p = panels[i]
+                      if (p.cw <= 0 || p.ch <= 0) continue
+                      var b = bitmaps[i]
+                      if (b == null || b.width != p.cw || b.height != p.ch) {
+                          b = Bitmap.createBitmap(p.cw, p.ch, Bitmap.Config.ARGB_8888)
+                          bitmaps[i] = b
+                          canvases[i] = Canvas(b)
+                      }
+                      b.eraseColor(Color.WHITE)
+                      webs[i].draw(canvases[i]!!)
                   }
-                  bmp!!.eraseColor(Color.WHITE)
-                  web.draw(bmpCanvas!!)
 
-                  canvas.drawBitmap(bmp!!, 0f, 0f, null)
-                  canvas.drawBitmap(bmp!!, bw.toFloat(), 0f, null)
+                  val f = frame
+                  for (eye in 0..1) {
+                      val ox = eye * bw
+                      val shift = if (eye == 0) -separationPx else separationPx
+                      canvas.save()
+                      canvas.clipRect(ox, 0f, ox + bw, bh)
 
-                  if (cursorX >= 0f) {
-                      cursorPaint.color = if (pinching) Color.RED else Color.CYAN
-                      val cy = cursorY * bh
-                      canvas.drawCircle(cursorX * bw, cy, 16f, cursorPaint)
-                      canvas.drawCircle(bw + cursorX * bw, cy, 16f, cursorPaint)
+                      // الكاميرا الحقيقية كخلفية (قص من المنتصف ليملأ العين)
+                      if (f != null) {
+                          val eyeAspect = bw / bh
+                          val fa = f.width.toFloat() / f.height
+                          val src = if (fa > eyeAspect) {
+                              val sw = f.height * eyeAspect
+                              val l = (f.width - sw) / 2f
+                              Rect(l.toInt(), 0, (l + sw).toInt(), f.height)
+                          } else {
+                              val sh = f.width / eyeAspect
+                              val t = (f.height - sh) / 2f
+                              Rect(0, t.toInt(), f.width, (t + sh).toInt())
+                          }
+                          canvas.drawBitmap(f, src, RectF(ox, 0f, ox + bw, bh), bitmapPaint)
+                      } else {
+                          canvas.drawColor(Color.BLACK)
+                      }
+
+                      // الشاشات
+                      for (idx in order) {
+                          val p = panels[idx]
+                          val b = bitmaps[idx] ?: continue
+                          val x = p.x + ox + shift
+                          canvas.drawRect(x, p.y, x + p.w, p.y + BAR, barPaint)
+                          val gx = x + p.w / 2f
+                          val gy = p.y + BAR / 2f
+                          canvas.drawLine(gx - 30f, gy - 6f, gx + 30f, gy - 6f, gripPaint)
+                          canvas.drawLine(gx - 30f, gy + 6f, gx + 30f, gy + 6f, gripPaint)
+
+                          val content = RectF(x, p.y + BAR, x + p.w, p.y + BAR + p.h)
+                          canvas.drawBitmap(b, null, content, bitmapPaint)
+                          if (idx == activeIndex) {
+                              canvas.drawRect(x, p.y, x + p.w, p.y + BAR + p.h, borderPaint)
+                          }
+                          canvas.drawRect(content.right - 28f, content.bottom - 28f, content.right, content.bottom, handlePaint)
+                      }
+
+                      // المؤشر
+                      if (cursorX >= 0f) {
+                          cursorPaint.color = if (pinching) Color.RED else Color.CYAN
+                          canvas.drawCircle(cursorX * bw + ox + shift, cursorY * bh, 12f, cursorPaint)
+                      }
+                      canvas.restore()
                   }
-                  postInvalidateOnAnimation()   // تحديث مستمر
+                  postInvalidateOnAnimation()
               }
           }
           EOF_FILE
