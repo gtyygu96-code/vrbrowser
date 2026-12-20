@@ -1,0 +1,360 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/example/vrbrowser
+          cat > settings.gradle.kts << 'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VRBrowser"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties << 'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          cat > app/build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.vrbrowser"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.vrbrowser"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.mediapipe:tasks-vision:0.10.14")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application
+                  android:label="VR Browser"
+                  android:theme="@style/Theme.AppCompat.NoActionBar"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/MainActivity.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+
+          import android.Manifest
+          import android.content.pm.ActivityInfo
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.util.Size
+          import android.view.InputDevice
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+          import kotlin.math.hypot
+
+          class MainActivity : AppCompatActivity() {
+
+              // غيّر هذا الرابط إلى الموقع الذي تريد فتحه
+              private val HOME_URL = "https://www.google.com"
+
+              private lateinit var web: WebView
+              private lateinit var stereo: StereoLayout
+              private lateinit var landmarker: HandLandmarker
+              private lateinit var executor: ExecutorService
+
+              private var touching = false
+              private var downTime = 0L
+              private var sx = 0.5f
+              private var sy = 0.5f
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) startCamera()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  WindowInsetsControllerCompat(window, window.decorView).apply {
+                      hide(WindowInsetsCompat.Type.systemBars())
+                      systemBarsBehavior =
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  }
+
+                  web = WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      webViewClient = WebViewClient()
+                      loadUrl(HOME_URL)
+                  }
+                  stereo = StereoLayout(this, web)
+                  setContentView(stereo)
+
+                  executor = Executors.newSingleThreadExecutor()
+                  setupLandmarker()
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                      == PackageManager.PERMISSION_GRANTED
+                  ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun setupLandmarker() {
+                  val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build()
+                  val opts = HandLandmarker.HandLandmarkerOptions.builder()
+                      .setBaseOptions(base)
+                      .setRunningMode(RunningMode.VIDEO)
+                      .setNumHands(1)
+                      .setMinHandDetectionConfidence(0.5f)
+                      .setMinHandPresenceConfidence(0.5f)
+                      .setMinTrackingConfidence(0.5f)
+                      .build()
+                  landmarker = HandLandmarker.createFromOptions(this, opts)
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val analysis = ImageAnalysis.Builder()
+                          .setTargetResolution(Size(640, 480))
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                      analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
+                      provider.unbindAll()
+                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun analyze(proxy: ImageProxy) {
+                  try {
+                      val mpImage = BitmapImageBuilder(proxy.toBitmap()).build()
+                      val options = ImageProcessingOptions.builder()
+                          .setRotationDegrees(proxy.imageInfo.rotationDegrees)
+                          .build()
+                      val result = landmarker.detectForVideo(mpImage, options, SystemClock.uptimeMillis())
+                      val hand = result.landmarks().firstOrNull()
+                      runOnUiThread { onHand(hand) }
+                  } catch (e: Exception) {
+                      // نتجاهل الإطار المعطوب
+                  } finally {
+                      proxy.close()
+                  }
+              }
+
+              // تحويل اليد إلى مؤشر ولمسات على الصفحة
+              private fun onHand(hand: List<NormalizedLandmark>?) {
+                  if (hand == null) {
+                      if (touching) { sendTouch(MotionEvent.ACTION_UP); touching = false }
+                      stereo.cursorX = -1f
+                      stereo.pinching = false
+                      return
+                  }
+                  val tip = hand[8]      // رأس السبابة
+                  val thumb = hand[4]    // رأس الإبهام
+                  val wrist = hand[0]
+                  val mid = hand[9]
+
+                  val handSize = hypot(wrist.x() - mid.x(), wrist.y() - mid.y())
+                  val d = hypot(tip.x() - thumb.x(), tip.y() - thumb.y())
+                  val threshold = if (touching) 0.55f else 0.35f   // لتثبيت القرصة
+                  val pinch = d < threshold * handSize
+
+                  // المؤشر عند منتصف الإبهام والسبابة حتى لا يقفز عند القرص
+                  val mx = (tip.x() + thumb.x()) / 2f
+                  val my = (tip.y() + thumb.y()) / 2f
+                  val tx = ((mx - 0.15f) / 0.7f).coerceIn(0f, 1f)
+                  val ty = ((my - 0.15f) / 0.7f).coerceIn(0f, 1f)
+                  sx += (tx - sx) * 0.5f     // تنعيم
+                  sy += (ty - sy) * 0.5f
+
+                  stereo.cursorX = sx
+                  stereo.cursorY = sy
+                  stereo.pinching = pinch
+
+                  if (pinch && !touching) { touching = true; sendTouch(MotionEvent.ACTION_DOWN) }
+                  else if (pinch && touching) sendTouch(MotionEvent.ACTION_MOVE)
+                  else if (!pinch && touching) { touching = false; sendTouch(MotionEvent.ACTION_UP) }
+              }
+
+              private fun sendTouch(action: Int) {
+                  val now = SystemClock.uptimeMillis()
+                  if (action == MotionEvent.ACTION_DOWN) downTime = now
+                  val x = sx * web.width
+                  val y = sy * web.height
+                  val ev = MotionEvent.obtain(downTime, now, action, x, y, 0)
+                  ev.source = InputDevice.SOURCE_TOUCHSCREEN
+                  web.dispatchTouchEvent(ev)
+                  ev.recycle()
+              }
+
+              // زر خفض الصوت = رجوع، زر رفع الصوت = الصفحة الرئيسية
+              override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+                  return when (keyCode) {
+                      KeyEvent.KEYCODE_VOLUME_DOWN -> { if (web.canGoBack()) web.goBack(); true }
+                      KeyEvent.KEYCODE_VOLUME_UP -> { web.loadUrl(HOME_URL); true }
+                      else -> super.onKeyDown(keyCode, event)
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  executor.shutdown()
+                  landmarker.close()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/StereoLayout.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.ViewGroup
+          import android.webkit.WebView
+
+          /**
+           * يعرض المتصفح (WebView) مرتين: عين يسرى + عين يمنى.
+           * المتصفح نفسه يأخذ نصف عرض الشاشة، ثم نرسم صورته مرتين.
+           */
+          class StereoLayout(context: Context, val web: WebView) : ViewGroup(context) {
+
+              // موضع المؤشر داخل عين واحدة (0..1). القيمة السالبة = المؤشر مخفي
+              var cursorX = -1f
+              var cursorY = -1f
+              var pinching = false
+
+              private var bmp: Bitmap? = null
+              private var bmpCanvas: Canvas? = null
+              private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  addView(web)
+                  setWillNotDraw(false)
+                  setBackgroundColor(Color.BLACK)
+              }
+
+              override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+                  val w = MeasureSpec.getSize(widthSpec)
+                  val h = MeasureSpec.getSize(heightSpec)
+                  web.measure(
+                      MeasureSpec.makeMeasureSpec(w / 2, MeasureSpec.EXACTLY),
+                      MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+                  )
+                  setMeasuredDimension(w, h)
+              }
+
+              override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                  web.layout(0, 0, (r - l) / 2, b - t)
+              }
+
+              // لا نرسم المتصفح مباشرة، بل ننسخه إلى صورة ثم نرسمها مرتين
+              override fun dispatchDraw(canvas: Canvas) {
+                  val bw = width / 2
+                  val bh = height
+                  if (bw <= 0 || bh <= 0) return
+
+                  if (bmp == null || bmp!!.width != bw || bmp!!.height != bh) {
+                      bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                      bmpCanvas = Canvas(bmp!!)
+                  }
+                  bmp!!.eraseColor(Color.WHITE)
+                  web.draw(bmpCanvas!!)
+
+                  canvas.drawBitmap(bmp!!, 0f, 0f, null)
+                  canvas.drawBitmap(bmp!!, bw.toFloat(), 0f, null)
+
+                  if (cursorX >= 0f) {
+                      cursorPaint.color = if (pinching) Color.RED else Color.CYAN
+                      val cy = cursorY * bh
+                      canvas.drawCircle(cursorX * bw, cy, 16f, cursorPaint)
+                      canvas.drawCircle(bw + cursorX * bw, cy, 16f, cursorPaint)
+                  }
+                  postInvalidateOnAnimation()   // تحديث مستمر
+              }
+          }
+          EOF_FILE
+          curl -L -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          ls -la app/src/main/assets
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRBrowser-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
