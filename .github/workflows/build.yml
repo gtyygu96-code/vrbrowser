@@ -139,7 +139,8 @@ jobs:
               private val tracker = HeadTracker()
 
               private var touching = false
-              private var mode = 0   // 1 نقر داخل الشاشة، 2 تحريك، 3 تغيير حجم، 4 زر
+              private var mode = 0   // 1 نقر داخل الشاشة، 2 تحريك، 3 تغيير حجم، 4 زر، 5 تحريك الشريط
+              private var lostFrames = 0
               private var touchPanel: StereoLayout.Panel? = null
               private var downTime = 0L
               private var cx = 0f
@@ -163,8 +164,8 @@ jobs:
 
                   stereo = StereoLayout(this)
                   setContentView(stereo)
-                  // شاشة واحدة كبيرة تبدأ بيوتيوب
-                  stereo.doOnLayout { stereo.addPanel(createWeb(YOUTUBE)) }
+                  // عند التشغيل يظهر شريط الأزرار فقط، ولا تُفتح أي شاشة
+                  stereo.doOnLayout { stereo.initMenu() }
 
                   executor = Executors.newSingleThreadExecutor()
                   setupLandmarker()
@@ -255,12 +256,17 @@ jobs:
               // تحويل اليد إلى مؤشر ولمسات
               private fun onHand(hand: List<NormalizedLandmark>?) {
                   if (hand == null) {
-                      releaseTouch()
-                      stereo.hand = null
-                      stereo.cursorX = -1f
-                      stereo.pinching = false
+                      // نتحمل ضياع اليد لبضعة إطارات حتى لا تنقطع القرصة أو السحب
+                      lostFrames++
+                      if (lostFrames > 6) {
+                          releaseTouch()
+                          stereo.hand = null
+                          stereo.cursorX = -1f
+                          stereo.pinching = false
+                      }
                       return
                   }
+                  lostFrames = 0
                   stereo.hand = hand.map { Pair(it.x(), it.y()) }
 
                   val tip = hand[8]      // رأس السبابة
@@ -270,14 +276,19 @@ jobs:
 
                   val handSize = hypot(wrist.x() - mid.x(), wrist.y() - mid.y())
                   val d = hypot(tip.x() - thumb.x(), tip.y() - thumb.y())
-                  val threshold = if (touching) 0.55f else 0.35f   // لتثبيت القرصة
+                  val threshold = if (touching) 0.60f else 0.40f   // لتثبيت القرصة وتسهيلها
                   val pinch = d < threshold * handSize
+                  stereo.pinchRatio = d / (0.40f * handSize)
 
                   // المؤشر عند منتصف الإبهام والسبابة، مطابقًا لموضع اليد الحقيقية في الكاميرا
                   val c = stereo.imgToEye((tip.x() + thumb.x()) / 2f, (tip.y() + thumb.y()) / 2f)
                   if (stereo.cursorX < 0f) { cx = c.first; cy = c.second }
-                  cx += (c.first - cx) * 0.5f     // تنعيم
-                  cy += (c.second - cy) * 0.5f
+                  // تنعيم متكيف: الحركة السريعة تتبع اليد فورًا، والبطيئة تُنعَّم لتقليل الارتجاف
+                  val dx = c.first - cx
+                  val dy = c.second - cy
+                  val alpha = (0.4f + hypot(dx, dy) / 70f).coerceAtMost(0.95f)
+                  cx += dx * alpha
+                  cy += dy * alpha
 
                   stereo.cursorX = cx
                   stereo.cursorY = cy
@@ -295,6 +306,10 @@ jobs:
                                   stereo.pressed = hit.id
                                   runButton(hit.id)
                               }
+                              StereoLayout.Hit.MenuMove -> {
+                                  mode = 5
+                                  stereo.beginMenuDrag(cx, cy)
+                              }
                               is StereoLayout.Hit.Pan -> {
                                   touchPanel = hit.panel
                                   stereo.bringToFront(hit.panel)
@@ -311,6 +326,7 @@ jobs:
                           1 -> sendTouch(MotionEvent.ACTION_MOVE)
                           2 -> stereo.dragTo(cx, cy)
                           3 -> stereo.resizeTo(cx, cy)
+                          5 -> stereo.dragMenuTo(cx, cy)
                       }
                   } else if (!pinch && touching) {
                       releaseTouch()
@@ -323,6 +339,7 @@ jobs:
                       1 -> sendTouch(MotionEvent.ACTION_UP)
                       2 -> stereo.endDrag()
                       3 -> stereo.endResize()
+                      5 -> stereo.endMenuDrag()
                   }
                   stereo.pressed = null
                   touching = false
@@ -388,14 +405,15 @@ jobs:
           import android.graphics.RectF
           import android.view.ViewGroup
           import android.webkit.WebView
+          import kotlin.math.abs
 
           /**
-           * شاشات تطفو فوق صورة الكاميرا الحقيقية، لكل عين نسخة.
-           * - الشاشات مثبتة في مكانها بالعالم (لا تتحرك عند تحريك الرأس).
+           * شاشات وشريط أزرار يطفون فوق صورة الكاميرا الحقيقية، لكل عين نسخة.
+           * كل شيء مثبت في مكانه بالعالم (لا يتحرك عند تحريك الرأس).
+           * - شريط الأزرار: اقرص على المقبض (النقاط) واسحب لتحريكه.
            * - الشريط العلوي لكل شاشة: اقرص واسحب لتحريكها.
            * - المربع السماوي في الزاوية السفلى اليمنى: اقرص واسحب لتغيير الحجم.
            * - داخل الشاشة: القرص = نقر / تمرير.
-           * - شريط الأزرار في أعلى العين ثابت أمام نظرك.
            */
           class StereoLayout(context: Context) : ViewGroup(context) {
 
@@ -410,18 +428,19 @@ jobs:
 
               sealed class Hit {
                   class Btn(val id: String) : Hit()
+                  object MenuMove : Hit()
                   class Pan(val panel: Panel, val zone: Zone) : Hit()
               }
 
               class MenuItem(val id: String, val label: String)
 
               companion object {
-                  private const val BAR = 56f          // ارتفاع شريط التحريك
-                  private const val CORNER = 80f       // منطقة تغيير الحجم
-                  private const val MENU_Y = 10f
-                  private const val MENU_H = 60f
-                  private const val MENU_W = 150f
-                  private const val MENU_GAP = 8f
+                  private const val BAR = 64f          // ارتفاع شريط تحريك الشاشة
+                  private const val CORNER = 100f      // منطقة تغيير الحجم
+                  private const val HANDLE = 64f       // مقبض تحريك شريط الأزرار
+                  private const val MENU_BTN_W = 130f
+                  private const val MENU_GAP = 6f
+                  private const val MENU_H = 64f
 
                   // وصلات عظام اليد (MediaPipe)
                   private val BONES = arrayOf(
@@ -450,17 +469,22 @@ jobs:
               var cursorX = -1f
               var cursorY = -1f
               var pinching = false
+              var pinchRatio = 1f      // 0 = الإصبعان ملتصقان، 1 = بعيدان
               var pressed: String? = null
 
               // الشاشات: الأخيرة في القائمة هي الأمامية
               val panels = ArrayList<Panel>()
               var active: Panel? = null
 
+              // موضع شريط الأزرار في العالم
+              var menuX = 0f
+              var menuY = 0f
+
               // آخر صورة من الكاميرا (بعد تدويرها)
               @Volatile
               var frame: Bitmap? = null
 
-              // إزاحة الرأس المتراكمة (بكسل العين). الشاشات تتحرك بعكس الرأس لتبقى ثابتة بالعالم
+              // إزاحة الرأس المتراكمة (بكسل العين). كل شيء يتحرك بعكس الرأس ليبقى ثابتًا بالعالم
               @Volatile
               var headX = 0f
               @Volatile
@@ -470,6 +494,11 @@ jobs:
               var hand: List<Pair<Float, Float>>? = null
 
               private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val cursorRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+                  color = Color.BLACK
+              }
               private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
               private val barPaint = Paint().apply { color = Color.argb(235, 30, 30, 30) }
               private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -482,29 +511,51 @@ jobs:
                   strokeWidth = 4f
                   color = Color.CYAN
               }
+              private val menuBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 15, 15, 15) }
               private val menuPaint = Paint(Paint.ANTI_ALIAS_FLAG)
               private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                   color = Color.WHITE
-                  textSize = 26f
+                  textSize = 24f
                   textAlign = Paint.Align.CENTER
+              }
+              private val boneOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.BLACK
+                  strokeWidth = 9f
+                  strokeCap = Paint.Cap.ROUND
               }
               private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                   color = Color.WHITE
-                  strokeWidth = 4f
+                  strokeWidth = 5f
+                  strokeCap = Paint.Cap.ROUND
               }
+              private val jointOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
               private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
 
               private var dragPanel: Panel? = null
               private var offX = 0f
               private var offY = 0f
               private var resizePanel: Panel? = null
+              private var menuDrag = false
+              private var menuOffX = 0f
+              private var menuOffY = 0f
 
               init {
                   setWillNotDraw(false)
                   setBackgroundColor(Color.BLACK)
               }
 
-              // ---------- إدارة الشاشات ----------
+              // ---------- إدارة الشاشات والشريط ----------
+
+              private fun menuWidth(): Float =
+                  HANDLE + items.size * MENU_BTN_W + (items.size - 1) * MENU_GAP
+
+              // وضع شريط الأزرار في الجزء السفلي من الرؤية (وليس أمام النظر)
+              fun initMenu() {
+                  val eyeW = width / 2f
+                  val eyeH = height.toFloat()
+                  menuX = (eyeW - menuWidth()) / 2f
+                  menuY = eyeH * 0.80f
+              }
 
               fun addPanel(web: WebView) {
                   val eyeW = width / 2f
@@ -528,7 +579,7 @@ jobs:
                   active = panels.lastOrNull()
               }
 
-              // إرجاع الشاشات إلى أمام نظرك
+              // إرجاع كل شيء إلى موضعه الأصلي أمام نظرك
               fun recenter() {
                   headX = 0f
                   headY = 0f
@@ -568,21 +619,28 @@ jobs:
 
               // ---------- تفاعل اليد ----------
 
-              private fun menuRect(i: Int, eyeW: Float): RectF {
-                  val total = items.size * MENU_W + (items.size - 1) * MENU_GAP
-                  val left = (eyeW - total) / 2f + i * (MENU_W + MENU_GAP)
-                  return RectF(left, MENU_Y, left + MENU_W, MENU_Y + MENU_H)
+              private fun menuRect(i: Int): RectF {
+                  val left = menuX + HANDLE + i * (MENU_BTN_W + MENU_GAP)
+                  return RectF(left, menuY + 4f, left + MENU_BTN_W, menuY + MENU_H - 4f)
               }
 
               fun hitTest(ex: Float, ey: Float): Hit? {
-                  val eyeW = width / 2f
-                  if (ey <= MENU_Y + MENU_H + 10f) {
-                      for (i in items.indices) {
-                          if (menuRect(i, eyeW).contains(ex, ey)) return Hit.Btn(items[i].id)
-                      }
-                  }
                   val wx = ex - headX
                   val wy = ey - headY
+
+                  // شريط الأزرار (فوق كل شيء). منطقة اللمس أكبر قليلًا من الشكل لتسهيل الإصابة
+                  val bg = RectF(menuX - 16f, menuY - 16f, menuX + menuWidth() + 16f, menuY + MENU_H + 16f)
+                  if (bg.contains(wx, wy)) {
+                      if (wx < menuX + HANDLE) return Hit.MenuMove
+                      var best = 0
+                      var bd = Float.MAX_VALUE
+                      for (i in items.indices) {
+                          val d = abs(menuRect(i).centerX() - wx)
+                          if (d < bd) { bd = d; best = i }
+                      }
+                      return Hit.Btn(items[best].id)
+                  }
+
                   for (k in panels.indices.reversed()) {
                       val p = panels[k]
                       val right = p.x + p.w
@@ -620,6 +678,20 @@ jobs:
               }
 
               fun endDrag() { dragPanel = null }
+
+              fun beginMenuDrag(ex: Float, ey: Float) {
+                  menuDrag = true
+                  menuOffX = ex - headX - menuX
+                  menuOffY = ey - headY - menuY
+              }
+
+              fun dragMenuTo(ex: Float, ey: Float) {
+                  if (!menuDrag) return
+                  menuX = ex - headX - menuOffX
+                  menuY = ey - headY - menuOffY
+              }
+
+              fun endMenuDrag() { menuDrag = false }
 
               fun beginResize(p: Panel) { resizePanel = p }
 
@@ -707,7 +779,7 @@ jobs:
                           canvas.drawColor(Color.BLACK)
                       }
 
-                      // الشاشات (مثبتة بالعالم: تتحرك بعكس حركة الرأس)
+                      // الشاشات
                       for (p in panels) {
                           val b = p.bmp ?: continue
                           val x = p.x + hx + ox + shift
@@ -715,25 +787,34 @@ jobs:
                           canvas.drawRect(x, y, x + p.w, y + BAR, barPaint)
                           val gx = x + p.w / 2f
                           val gy = y + BAR / 2f
-                          canvas.drawLine(gx - 36f, gy - 7f, gx + 36f, gy - 7f, gripPaint)
-                          canvas.drawLine(gx - 36f, gy + 7f, gx + 36f, gy + 7f, gripPaint)
+                          canvas.drawLine(gx - 40f, gy - 8f, gx + 40f, gy - 8f, gripPaint)
+                          canvas.drawLine(gx - 40f, gy + 8f, gx + 40f, gy + 8f, gripPaint)
 
                           val content = RectF(x, y + BAR, x + p.w, y + BAR + p.h)
                           canvas.drawBitmap(b, null, content, bitmapPaint)
                           if (p === active) {
                               canvas.drawRect(x, y, x + p.w, y + BAR + p.h, borderPaint)
                           }
-                          canvas.drawRect(content.right - 36f, content.bottom - 36f, content.right, content.bottom, handlePaint)
+                          canvas.drawRect(content.right - 44f, content.bottom - 44f, content.right, content.bottom, handlePaint)
                       }
 
-                      // شريط الأزرار (ثابت أمام النظر)
+                      // شريط الأزرار (ثابت في العالم، فوق الشاشات)
+                      val mx = menuX + hx + ox + shift
+                      val my = menuY + hy
+                      canvas.drawRoundRect(
+                          RectF(mx - 8f, my - 8f, mx + menuWidth() + 8f, my + MENU_H + 8f),
+                          22f, 22f, menuBgPaint
+                      )
+                      for (k in -1..1) {
+                          canvas.drawCircle(mx + HANDLE / 2f, my + MENU_H / 2f + k * 16f, 5f, gripPaint)
+                      }
                       for (i in items.indices) {
-                          val r = menuRect(i, bw)
-                          r.offset(ox + shift, 0f)
+                          val r = menuRect(i)
+                          r.offset(hx + ox + shift, hy)
                           menuPaint.color = if (items[i].id == pressed) Color.argb(255, 0, 160, 200)
-                          else Color.argb(220, 30, 30, 30)
+                          else Color.argb(230, 45, 45, 45)
                           canvas.drawRoundRect(r, 14f, 14f, menuPaint)
-                          canvas.drawText(items[i].label, r.centerX(), r.centerY() + 9f, textPaint)
+                          canvas.drawText(items[i].label, r.centerX(), r.centerY() + 8f, textPaint)
                       }
 
                       // مفاصل اليد البيضاء
@@ -741,17 +822,25 @@ jobs:
                           for (bone in BONES) {
                               val a = handPts[bone[0]]
                               val c = handPts[bone[1]]
+                              canvas.drawLine(ox + a.first, a.second, ox + c.first, c.second, boneOutline)
+                          }
+                          for (bone in BONES) {
+                              val a = handPts[bone[0]]
+                              val c = handPts[bone[1]]
                               canvas.drawLine(ox + a.first, a.second, ox + c.first, c.second, bonePaint)
                           }
                           for (pt in handPts) {
-                              canvas.drawCircle(ox + pt.first, pt.second, 7f, jointPaint)
+                              canvas.drawCircle(ox + pt.first, pt.second, 11f, jointOutline)
+                              canvas.drawCircle(ox + pt.first, pt.second, 8f, jointPaint)
                           }
                       }
 
-                      // المؤشر بين الإبهام والسبابة
+                      // المؤشر بين الإبهام والسبابة: يصغر كلما اقترب الإصبعان
                       if (cursorX >= 0f) {
+                          val radius = 10f + 18f * pinchRatio.coerceIn(0f, 1f)
                           cursorPaint.color = if (pinching) Color.RED else Color.CYAN
-                          canvas.drawCircle(ox + cursorX, cursorY, 14f, cursorPaint)
+                          canvas.drawCircle(ox + cursorX, cursorY, radius, cursorPaint)
+                          canvas.drawCircle(ox + cursorX, cursorY, radius, cursorRing)
                       }
                       canvas.restore()
                   }
