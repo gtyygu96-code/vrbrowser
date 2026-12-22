@@ -1,0 +1,200 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Create project files
+      run: |
+        mkdir -p app/src/main/java/com/example/vrbrowser
+
+        cat << 'EOF' > settings.gradle
+        pluginManagement {
+            repositories {
+                google()
+                mavenCentral()
+                gradlePluginPortal()
+            }
+        }
+        dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+                google()
+                mavenCentral()
+            }
+        }
+        rootProject.name = "VRBrowser"
+        include ':app'
+        EOF
+
+        cat << 'EOF' > build.gradle
+        plugins {
+            id 'com.android.application' version '8.2.0' apply false
+        }
+        EOF
+
+        cat << 'EOF' > gradle.properties
+        android.useAndroidX=true
+        org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+        EOF
+
+        cat << 'EOF' > app/build.gradle
+        plugins {
+            id 'com.android.application'
+        }
+        android {
+            namespace 'com.example.vrbrowser'
+            compileSdk 34
+            defaultConfig {
+                applicationId "com.example.vrbrowser"
+                minSdk 24
+                targetSdk 34
+                versionCode 1
+                versionName "1.0"
+            }
+            buildTypes {
+                release {
+                    minifyEnabled false
+                }
+            }
+            compileOptions {
+                sourceCompatibility JavaVersion.VERSION_17
+                targetCompatibility JavaVersion.VERSION_17
+            }
+        }
+        dependencies {
+            implementation 'androidx.appcompat:appcompat:1.6.1'
+        }
+        EOF
+
+        cat << 'EOF' > app/src/main/AndroidManifest.xml
+        <?xml version="1.0" encoding="utf-8"?>
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application
+                android:allowBackup="true"
+                android:label="VR Browser"
+                android:theme="@style/Theme.AppCompat.NoActionBar"
+                android:usesCleartextTraffic="true">
+                <activity
+                    android:name=".MainActivity"
+                    android:configChanges="orientation|screenSize|keyboardHidden"
+                    android:exported="true"
+                    android:screenOrientation="landscape">
+                    <intent-filter>
+                        <action android:name="android.intent.action.MAIN" />
+                        <category android:name="android.intent.category.LAUNCHER" />
+                    </intent-filter>
+                </activity>
+            </application>
+        </manifest>
+        EOF
+
+        cat << 'EOF' > app/src/main/java/com/example/vrbrowser/MainActivity.java
+        package com.example.vrbrowser;
+        import android.os.Bundle;
+        import android.view.View;
+        import android.webkit.WebSettings;
+        import android.webkit.WebView;
+        import android.webkit.WebViewClient;
+        import androidx.appcompat.app.AppCompatActivity;
+
+        public class MainActivity extends AppCompatActivity {
+            private WebView webView;
+
+            @Override
+            protected void onCreate(Bundle savedInstanceState) {
+                super.onCreate(savedInstanceState);
+                hideSystemUI();
+
+                webView = new WebView(this);
+                setContentView(webView);
+
+                WebSettings webSettings = webView.getSettings();
+                webSettings.setJavaScriptEnabled(true);
+                webSettings.setDomStorageEnabled(true);
+                webSettings.setMediaPlaybackRequiresUserGesture(false);
+                webSettings.setAllowFileAccess(true);
+
+                webView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public void onPageFinished(WebView view, String url) {
+                        super.onPageFinished(view, url);
+                        String vrCss = "javascript:(function() {" +
+                            "var style = document.createElement('style');" +
+                            "style.innerHTML = 'body { margin: 0 !important; background: #000 !important; overflow: hidden !important; }' +"
+                            "'.vr-wrapper { display: flex; width: 100vw; height: 100vh; perspective: 600px; background: #000; align-items: center; justify-content: center; gap: 4px; }' +"
+                            "'.vr-eye { width: 49vw; height: 92vh; overflow: hidden; border-radius: 36px; box-shadow: inset 0 0 28px rgba(0,0,0,0.85); transform: scale(0.95); background: #fff; }' +"
+                            "'.vr-eye.left { transform: rotateY(8deg) scale(0.95); }' +"
+                            "'.vr-eye.right { transform: rotateY(-8deg) scale(0.95); }' +"
+                            "'.vr-eye iframe { width: 100%; height: 100%; border: none; }';" +
+                            "document.head.appendChild(style);" +
+                            "if (!document.getElementById('vr-injected')) {" +
+                            "  var wrapper = document.createElement('div');" +
+                            "  wrapper.id = 'vr-injected';" +
+                            "  wrapper.className = 'vr-wrapper';" +
+                            "  var left = document.createElement('div'); left.className = 'vr-eye left';" +
+                            "  var right = document.createElement('div'); right.className = 'vr-eye right';" +
+                            "  var currentUrl = window.location.href;" +
+                            "  left.innerHTML = '<iframe src=\"' + currentUrl + '\"></iframe>';" +
+                            "  right.innerHTML = '<iframe src=\"' + currentUrl + '\"></iframe>';" +
+                            "  wrapper.appendChild(left);" +
+                            "  wrapper.appendChild(right);" +
+                            "  document.body.innerHTML = '';" +
+                            "  document.body.appendChild(wrapper);" +
+                            "}" +
+                            "})()";
+                        view.loadUrl(vrCss);
+                    }
+                });
+
+                webView.loadUrl("https://www.google.com");
+            }
+
+            private void hideSystemUI() {
+                getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                );
+            }
+
+            @Override
+            public void onBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    super.onBackPressed();
+                }
+            }
+        }
+        EOF
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v4
+      with:
+        gradle-version: '8.4'
+
+    - name: Build Debug APK
+      run: gradle assembleDebug
+
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: vrbrowser-debug
+        path: app/build/outputs/apk/debug/app-debug.apk
