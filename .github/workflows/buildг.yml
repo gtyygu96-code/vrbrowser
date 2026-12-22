@@ -1,0 +1,1335 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/example/vrbrowser
+          cat > settings.gradle.kts << 'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VRBrowser"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties << 'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          cat > app/build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.vrbrowser"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.vrbrowser"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.mediapipe:tasks-vision:0.10.14")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application
+                  android:label="VR Browser"
+                  android:theme="@style/Theme.AppCompat.NoActionBar"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/MainActivity.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.ActivityInfo
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
+          import android.graphics.RectF
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.util.Size
+          import android.view.InputDevice
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.core.view.doOnLayout
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.Locale
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+          import kotlin.math.hypot
+
+          class MainActivity : AppCompatActivity() {
+
+              private val GOOGLE = "https://www.google.com"
+
+              private lateinit var stereo: StereoLayout
+              private var landmarker: HandLandmarker? = null
+              private lateinit var executor: ExecutorService
+              private lateinit var detector: ExecutorService
+              @Volatile private var detecting = false
+              @Volatile private var lastMask: RectF? = null
+              @Volatile private var detMs = 0L
+              @Volatile private var handFps = 0f
+              @Volatile private var headMs = 0L
+              private var handFrames = 0
+              private var handT0 = 0L
+              private val tracker = HeadTracker()
+
+              private var touching = false
+              private var mode = 0
+              private var touchPanel: StereoLayout.Panel? = null
+              private var downTime = 0L
+              private var cx = 0f
+              private var cy = 0f
+              private var lostFrames = 0
+              private var pinchStreak = 0
+              private var releaseStreak = 0
+              private var camFrames = 0
+              private var camT0 = 0L
+
+              private var recognizer: SpeechRecognizer? = null
+              private var listening = false
+              private var voicePanel: StereoLayout.Panel? = null
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) startCamera()
+                  }
+
+              private val audioPermissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) startVoice() else stereo.showToast("لم يتم السماح بالميكروفون")
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  WindowInsetsControllerCompat(window, window.decorView).apply {
+                      hide(WindowInsetsCompat.Type.systemBars())
+                      systemBarsBehavior =
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  }
+
+                  stereo = StereoLayout(this)
+                  setContentView(stereo)
+                  stereo.gazeListener = { hit ->
+                      if (hit is StereoLayout.Hit.Btn) {
+                          runButton(hit.id)
+                      } else if (hit is StereoLayout.Hit.PanBtn) {
+                          stereo.active = hit.panel
+                          runPanelButton(hit.panel, hit.id)
+                      }
+                  }
+                  stereo.doOnLayout { stereo.arrangeFront() }
+
+                  executor = Executors.newSingleThreadExecutor()
+                  detector = Executors.newSingleThreadExecutor()
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                      == PackageManager.PERMISSION_GRANTED
+                  ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun createWeb(url: String): WebView {
+                  return WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      settings.useWideViewPort = true
+                      settings.loadWithOverviewMode = true
+                      webViewClient = WebViewClient()
+                      loadUrl(url)
+                  }
+              }
+
+              private fun buildLandmarker(): HandLandmarker {
+                  val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build()
+                  val opts = HandLandmarker.HandLandmarkerOptions.builder()
+                      .setBaseOptions(base)
+                      .setRunningMode(RunningMode.VIDEO)
+                      .setNumHands(1)
+                      .setMinHandDetectionConfidence(0.5f)
+                      .setMinHandPresenceConfidence(0.5f)
+                      .setMinTrackingConfidence(0.5f)
+                      .build()
+                  return HandLandmarker.createFromOptions(this, opts)
+              }
+
+              private fun ensureLandmarker(): HandLandmarker {
+                  val existing = landmarker
+                  if (existing != null) return existing
+                  val created = buildLandmarker()
+                  landmarker = created
+                  return created
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val analysis = ImageAnalysis.Builder()
+                          .setTargetResolution(Size(640, 480))
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                      analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
+                      provider.unbindAll()
+                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun analyze(proxy: ImageProxy) {
+                  try {
+                      val raw = proxy.toBitmap()
+                      val rot = proxy.imageInfo.rotationDegrees
+                      val m = Matrix()
+                      m.postRotate(rot.toFloat())
+                      val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, false)
+                      if (raw !== upright) raw.recycle()
+                      stereo.frame = upright
+
+                      camFrames++
+                      val nowMs = SystemClock.uptimeMillis()
+                      if (nowMs - camT0 >= 1000L) {
+                          stereo.camFps = camFrames * 1000f / (nowMs - camT0)
+                          camFrames = 0
+                          camT0 = nowMs
+                      }
+
+                      if (!detecting) {
+                          detecting = true
+                          try {
+                              detector.execute { detectHand(upright) }
+                          } catch (e: Exception) {
+                              detecting = false
+                          }
+                      }
+
+                      val t1 = SystemClock.uptimeMillis()
+                      val shift = tracker.update(upright, lastMask)
+                      if (shift != null) {
+                          stereo.addHeadShift(shift.first, shift.second, HeadTracker.W.toFloat())
+                      }
+                      headMs = SystemClock.uptimeMillis() - t1
+                      stereo.stats = "hand " + handFps.toInt() + "/s det " + detMs + "ms head " + headMs + "ms"
+                  } catch (e: Exception) {
+                  } finally {
+                      proxy.close()
+                  }
+              }
+
+              private fun detectHand(img: Bitmap) {
+                  try {
+                      val lm = ensureLandmarker()
+                      val mpImage = BitmapImageBuilder(img).build()
+                      val t0 = SystemClock.uptimeMillis()
+                      val result = lm.detectForVideo(mpImage, t0)
+                      detMs = SystemClock.uptimeMillis() - t0
+                      val hand = result.landmarks().firstOrNull()
+                      lastMask = computeMask(hand)
+
+                      handFrames++
+                      val now = SystemClock.uptimeMillis()
+                      if (now - handT0 >= 1000L) {
+                          handFps = handFrames * 1000f / (now - handT0)
+                          handFrames = 0
+                          handT0 = now
+                      }
+
+                      runOnUiThread { onHand(hand) }
+                  } catch (e: Exception) {
+                  } finally {
+                      detecting = false
+                  }
+              }
+
+              private fun computeMask(hand: List<NormalizedLandmark>?): RectF? {
+                  if (hand == null) return null
+                  var x0 = 1f
+                  var y0 = 1f
+                  var x1 = 0f
+                  var y1 = 0f
+                  for (p in hand) {
+                      x0 = minOf(x0, p.x())
+                      y0 = minOf(y0, p.y())
+                      x1 = maxOf(x1, p.x())
+                      y1 = maxOf(y1, p.y())
+                  }
+                  return RectF(
+                      (x0 - 0.05f) * HeadTracker.W, (y0 - 0.05f) * HeadTracker.H,
+                      (x1 + 0.05f) * HeadTracker.W, (y1 + 0.05f) * HeadTracker.H
+                  )
+              }
+
+              private fun onHand(hand: List<NormalizedLandmark>?) {
+                  if (hand == null) {
+                      lostFrames++
+                      if (lostFrames > 6) {
+                          releaseTouch()
+                          pinchStreak = 0
+                          releaseStreak = 0
+                          stereo.hand = null
+                          stereo.cursorX = -1f
+                          stereo.pinching = false
+                      }
+                      return
+                  }
+                  lostFrames = 0
+                  stereo.hand = hand.map { Pair(it.x(), it.y()) }
+
+                  val tip = hand[8]
+                  val thumb = hand[4]
+                  val wrist = hand[0]
+                  val mid = hand[9]
+
+                  val handSize = hypot(wrist.x() - mid.x(), wrist.y() - mid.y()).coerceAtLeast(1e-4f)
+                  val d = hypot(tip.x() - thumb.x(), tip.y() - thumb.y())
+                  val threshold = if (touching) 0.60f else 0.40f
+                  val rawPinch = d < threshold * handSize
+                  if (rawPinch) {
+                      pinchStreak++
+                      releaseStreak = 0
+                  } else {
+                      releaseStreak++
+                      pinchStreak = 0
+                  }
+                  val pinch = if (touching) releaseStreak < 3 else pinchStreak >= 2
+                  stereo.pinchRatio = d / (0.40f * handSize)
+
+                  val c = stereo.imgToEye((tip.x() + thumb.x()) / 2f, (tip.y() + thumb.y()) / 2f)
+                  val eyeW = (stereo.width / 2f).coerceAtLeast(1f)
+                  val eyeH = stereo.height.toFloat().coerceAtLeast(1f)
+                  val gain = 1.15f
+                  val targetX = ((c.first - eyeW / 2f) * gain + eyeW / 2f).coerceIn(0f, eyeW)
+                  val targetY = ((c.second - eyeH / 2f) * gain + eyeH / 2f).coerceIn(0f, eyeH)
+
+                  if (stereo.cursorX < 0f) { cx = targetX; cy = targetY }
+                  val dx = targetX - cx
+                  val dy = targetY - cy
+                  val alpha = (0.55f + hypot(dx, dy) / 50f).coerceAtMost(0.97f)
+                  cx += dx * alpha
+                  cy += dy * alpha
+
+                  stereo.cursorX = cx
+                  stereo.cursorY = cy
+                  stereo.pinching = pinch
+
+                  val hit = stereo.hitTest(cx, cy)
+                  if (!touching && hit is StereoLayout.Hit.Pan) stereo.active = hit.panel
+
+                  if (pinch && !touching) {
+                      if (hit != null) {
+                          touching = true
+                          when (hit) {
+                              is StereoLayout.Hit.Btn -> {
+                                  mode = 4
+                                  stereo.pressed = hit.id
+                                  runButton(hit.id)
+                              }
+                              StereoLayout.Hit.MenuMove -> {
+                                  mode = 5
+                                  stereo.beginMenuDrag(cx, cy)
+                              }
+                              is StereoLayout.Hit.Slider -> {
+                                  mode = 6
+                                  stereo.beginDistance(hit.panel, cx)
+                              }
+                              is StereoLayout.Hit.PanBtn -> {
+                                  mode = 4
+                                  stereo.active = hit.panel
+                                  runPanelButton(hit.panel, hit.id)
+                              }
+                              is StereoLayout.Hit.Pan -> {
+                                  touchPanel = hit.panel
+                                  stereo.bringToFront(hit.panel)
+                                  when (hit.zone) {
+                                      StereoLayout.Zone.CONTENT -> { mode = 1; sendTouch(MotionEvent.ACTION_DOWN) }
+                                      StereoLayout.Zone.BAR -> { mode = 2; stereo.beginDrag(hit.panel, cx, cy) }
+                                      StereoLayout.Zone.CORNER -> { mode = 3; stereo.beginResize(hit.panel) }
+                                  }
+                              }
+                          }
+                      }
+                  } else if (pinch && touching) {
+                      when (mode) {
+                          1 -> sendTouch(MotionEvent.ACTION_MOVE)
+                          2 -> stereo.dragTo(cx, cy)
+                          3 -> stereo.resizeTo(cx, cy)
+                          5 -> stereo.dragMenuTo(cx, cy)
+                          6 -> stereo.distanceTo(cx)
+                      }
+                  } else if (!pinch && touching) {
+                      releaseTouch()
+                  }
+              }
+
+              private fun releaseTouch() {
+                  if (!touching) return
+                  when (mode) {
+                      1 -> sendTouch(MotionEvent.ACTION_UP)
+                      2 -> stereo.endDrag()
+                      3 -> stereo.endResize()
+                      5 -> stereo.endMenuDrag()
+                      6 -> stereo.endDistance()
+                  }
+                  stereo.pressed = null
+                  touching = false
+                  mode = 0
+              }
+
+              private fun sendTouch(action: Int) {
+                  val p = touchPanel ?: return
+                  stereo.boostWeb()
+                  val (x, y) = stereo.toLocal(p, cx, cy)
+                  val now = SystemClock.uptimeMillis()
+                  if (action == MotionEvent.ACTION_DOWN) downTime = now
+                  val ev = MotionEvent.obtain(downTime, now, action, x, y, 0)
+                  ev.source = InputDevice.SOURCE_TOUCHSCREEN
+                  p.web.dispatchTouchEvent(ev)
+                  ev.recycle()
+              }
+
+              private fun loadInActive(url: String) {
+                  val a = stereo.active
+                  if (a == null) stereo.addPanel(createWeb(url)) else a.web.loadUrl(url)
+              }
+
+              private fun runButton(id: String) {
+                  when (id) {
+                      "newscr" -> stereo.addPanel(createWeb(GOOGLE))
+                      "front" -> stereo.arrangeFront()
+                      "env" -> {
+                          val envName = stereo.cycleEnvironment()
+                          stereo.showToast("البيئة: " + envName)
+                      }
+                      "closescr" -> stereo.active?.let { stereo.removePanel(it) }
+                      "exit" -> finish()
+                      else -> {
+                          val url = stereo.urlFor(id)
+                          if (url != null) loadInActive(url)
+                      }
+                  }
+              }
+
+              private fun runPanelButton(p: StereoLayout.Panel, id: String) {
+                  when (id) {
+                      "back" -> if (p.web.canGoBack()) p.web.goBack()
+                      "fwd" -> if (p.web.canGoForward()) p.web.goForward()
+                      "up" -> p.web.pageUp(false)
+                      "down" -> p.web.pageDown(false)
+                      "mic" -> { voicePanel = p; startVoice() }
+                      "close" -> stereo.removePanel(p)
+                      "left" -> stereo.movePanel(p, -1)
+                      "right" -> stereo.movePanel(p, 1)
+                  }
+              }
+
+              private fun startVoice() {
+                  if (listening) return
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      stereo.showToast("البحث الصوتي غير متوفر على هذا الجوال")
+                      return
+                  }
+                  if (recognizer == null) {
+                      val r = SpeechRecognizer.createSpeechRecognizer(this)
+                      r.setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(params: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onError(error: Int) {
+                              listening = false
+                              stereo.showToast("لم أسمع شيئًا، حاول مرة أخرى")
+                          }
+                          override fun onResults(results: Bundle?) {
+                              listening = false
+                              val text = results
+                                  ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                  ?.firstOrNull()
+                              if (text.isNullOrBlank()) {
+                                  stereo.showToast("لم أسمع شيئًا، حاول مرة أخرى")
+                              } else {
+                                  searchFor(text)
+                              }
+                          }
+                      })
+                      recognizer = r
+                  }
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                      putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                  }
+                  listening = true
+                  stereo.showToast("تكلم الآن...", 8000L)
+                  recognizer?.startListening(intent)
+              }
+
+              private fun searchFor(text: String) {
+                  val q = Uri.encode(text)
+                  var panel = voicePanel
+                  if (panel == null || !stereo.panels.contains(panel)) panel = stereo.active
+                  val host = Uri.parse(panel?.web?.url ?: "").host ?: ""
+                  val url = if (host.contains("youtube")) {
+                      "https://m.youtube.com/results?search_query=$q"
+                  } else {
+                      "https://www.google.com/search?q=$q"
+                  }
+                  if (panel == null) stereo.addPanel(createWeb(url)) else panel.web.loadUrl(url)
+                  stereo.showToast("بحث: $text")
+              }
+
+              override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+                  return when (keyCode) {
+                      KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                          val w = stereo.active?.web
+                          if (w != null && w.canGoBack()) w.goBack()
+                          true
+                      }
+                      KeyEvent.KEYCODE_VOLUME_UP -> { stereo.toggleLauncher(); true }
+                      else -> super.onKeyDown(keyCode, event)
+                  }
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  recognizer?.destroy()
+                  detector.execute { landmarker?.close() }
+                  detector.shutdown()
+                  executor.shutdown()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/StereoLayout.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.graphics.RectF
+          import android.os.SystemClock
+          import android.view.ViewGroup
+          import android.webkit.WebView
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          class StereoLayout(context: Context) : ViewGroup(context) {
+
+              class Panel(
+                  val web: WebView,
+                  var x: Float,
+                  var y: Float,
+                  var w: Float,
+                  var h: Float,
+                  var curveAmount: Float = 0.14f
+              ) {
+                  var cw = (w * PAGE_SCALE).toInt()
+                  var ch = (h * PAGE_SCALE).toInt()
+                  var bmp: Bitmap? = null
+                  var cv: Canvas? = null
+                  var lastDraw = 0L
+              }
+
+              enum class Zone { CONTENT, BAR, CORNER }
+
+              sealed class Hit {
+                  class Btn(val id: String) : Hit()
+                  object MenuMove : Hit()
+                  class PanBtn(val panel: Panel, val id: String) : Hit()
+                  class Slider(val panel: Panel) : Hit()
+                  class Pan(val panel: Panel, val zone: Zone) : Hit()
+              }
+
+              class AppItem(val id: String, val label: String, val url: String)
+              class Action(val id: String, val label: String)
+
+              companion object {
+                  const val PAGE_SCALE = 2.0f
+                  private const val GAZE_MS = 1000L
+                  private val BONES = arrayOf(
+                      intArrayOf(0, 1), intArrayOf(1, 2), intArrayOf(2, 3), intArrayOf(3, 4),
+                      intArrayOf(0, 5), intArrayOf(5, 6), intArrayOf(6, 7), intArrayOf(7, 8),
+                      intArrayOf(5, 9), intArrayOf(9, 10), intArrayOf(10, 11), intArrayOf(11, 12),
+                      intArrayOf(9, 13), intArrayOf(13, 14), intArrayOf(14, 15), intArrayOf(15, 16),
+                      intArrayOf(13, 17), intArrayOf(17, 18), intArrayOf(18, 19), intArrayOf(19, 20),
+                      intArrayOf(0, 17)
+                  )
+              }
+
+              val apps = listOf(
+                  AppItem("yt", "YouTube", "https://m.youtube.com"),
+                  AppItem("tt", "TikTok", "https://www.tiktok.com"),
+                  AppItem("ig", "Instagram", "https://www.instagram.com"),
+                  AppItem("wa", "WhatsApp", "https://web.whatsapp.com"),
+                  AppItem("gpt", "ChatGPT", "https://chatgpt.com"),
+                  AppItem("gem", "Gemini", "https://gemini.google.com"),
+                  AppItem("google", "Google", "https://www.google.com"),
+                  AppItem("wiki", "Wikipedia", "https://www.wikipedia.org")
+              )
+
+              val actions = listOf(
+                  Action("newscr", "شاشة جديدة"),
+                  Action("front", "رتب قدامي"),
+                  Action("env", "البيئة"),
+                  Action("closescr", "إغلاق"),
+                  Action("exit", "خروج")
+              )
+
+              private val panelButtons = listOf("back", "fwd", "up", "down", "left", "right", "mic", "close")
+
+              fun urlFor(id: String): String? = apps.firstOrNull { it.id == id }?.url
+
+              private val u: Float get() = (height / 1080f * 1.2f).coerceIn(0.6f, 1.8f)
+              private val barH: Float get() = 64f * u
+              private val cornerSize: Float get() = 100f * u
+              private val padL: Float get() = 24f * u
+              private val cell: Float get() = 140f * u
+              private val iconR: Float get() = 40f * u
+              private val rowH: Float get() = 130f * u
+              private val topStrip: Float get() = 48f * u
+              private val launcherW: Float get() = 2f * padL + 4f * cell
+              private val actionsTop: Float get() = topStrip + 10f * u + 2f * rowH + 8f * u
+              private val actionH: Float get() = 56f * u
+              private val launcherH: Float get() = actionsTop + actionH + 20f * u
+              private val ctrlH: Float get() = 56f * u
+              private val ctrlBtnW: Float get() = 64f * u
+              private val ctrlGap: Float get() = 6f * u
+              private val ctrlW: Float
+                  get() = 20f * u + panelButtons.size * ctrlBtnW + (panelButtons.size - 1) * ctrlGap
+
+              var separationPx = 10f
+              var cursorX = -1f
+              var cursorY = -1f
+              var pinching = false
+              var pinchRatio = 1f
+              var pressed: String? = null
+
+              val panels = ArrayList<Panel>()
+              var active: Panel? = null
+
+              var menuX = 0f
+              var menuY = 0f
+
+              @Volatile var frame: Bitmap? = null
+              @Volatile var headX = 0f
+              @Volatile var headY = 0f
+              var hand: List<Pair<Float, Float>>? = null
+
+              var envIndex = 0
+              private var fxX = 0f
+              private var fxY = 0f
+
+              fun cycleEnvironment(): String {
+                  envIndex = (envIndex + 1) % Environments.names.size
+                  fxX = headX
+                  fxY = headY
+                  return Environments.names[envIndex]
+              }
+
+              var gazeListener: ((Hit) -> Unit)? = null
+              private var gazeKey: String? = null
+              private var gazeLocked: String? = null
+              private var gazeStart = 0L
+              private var gazeCooldownUntil = 0L
+              private var gazeProgress = 0f
+              private val reticleOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+              private val reticleDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+              private val reticleArc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.WHITE
+                  strokeCap = Paint.Cap.ROUND
+              }
+
+              private var toastText: String? = null
+              private var toastUntil = 0L
+
+              @Volatile var camFps = 0f
+              @Volatile var stats = ""
+              private var uiFps = 0f
+              private var fpsCount = 0
+              private var fpsT0 = 0L
+              private var fastUntil = 0L
+
+              fun boostWeb(ms: Long = 600L) {
+                  fastUntil = SystemClock.uptimeMillis() + ms
+              }
+
+              private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val cursorRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+                  color = Color.BLACK
+              }
+              private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val barPaint = Paint().apply { color = Color.argb(235, 30, 30, 30) }
+              private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.LTGRAY
+                  strokeWidth = 4f
+              }
+              private val handlePaint = Paint().apply { color = Color.CYAN }
+              private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+                  color = Color.CYAN
+              }
+              private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 18, 18, 18) }
+              private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  textAlign = Paint.Align.CENTER
+              }
+              private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.WHITE
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val iconText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  isFakeBoldText = true
+              }
+              private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.CYAN
+              }
+              private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.WHITE
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val path = Path()
+              private val boneOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.BLACK
+                  strokeWidth = 9f
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  strokeWidth = 5f
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val jointOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+              private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+
+              private var dragPanel: Panel? = null
+              private var offX = 0f
+              private var offY = 0f
+              private var resizePanel: Panel? = null
+              private var menuDrag = false
+              private var menuOffX = 0f
+              private var menuOffY = 0f
+
+              init {
+                  setWillNotDraw(false)
+                  setBackgroundColor(Color.BLACK)
+              }
+
+              private fun curveOffsetY(uX: Float, panelW: Float, curve: Float): Float {
+                  val centered = (uX - 0.5f) * 2f
+                  return centered * centered * panelW * curve * 0.18f
+              }
+
+              fun showToast(text: String, ms: Long = 2500L) {
+                  toastText = text
+                  toastUntil = SystemClock.uptimeMillis() + ms
+              }
+
+              fun arrangeFront() {
+                  val eyeW = width / 2f
+                  for (i in panels.indices) {
+                      val p = panels[i]
+                      p.x = (eyeW - p.w) / 2f - headX + i * 40f * u
+                      p.y = 12f * u - headY + i * 40f * u
+                  }
+                  menuX = (eyeW - launcherW) / 2f - headX
+                  tuckLauncher()
+              }
+
+              private fun tuckLauncher() {
+                  val eyeH = height.toFloat()
+                  if (panels.isEmpty()) {
+                      menuY = eyeH - launcherH - 12f * u - headY
+                      return
+                  }
+                  var low = 0f
+                  for (p in panels) low = maxOf(low, p.y + barH + p.h + 18f * u + ctrlH + sliderH)
+                  menuY = low + 20f * u
+              }
+
+              fun toggleLauncher() {
+                  val eyeW = width / 2f
+                  val eyeH = height.toFloat()
+                  if (menuY + headY < eyeH * 0.85f) {
+                      tuckLauncher()
+                  } else {
+                      menuX = (eyeW - launcherW) / 2f - headX
+                      menuY = eyeH - launcherH - 12f * u - headY
+                  }
+              }
+
+              fun addPanel(web: WebView) {
+                  val eyeW = width / 2f
+                  val eyeH = height.toFloat()
+                  val pw = eyeW * 0.82f
+                  val ph = eyeH * 0.76f - barH
+                  val n = panels.size
+                  val x = (eyeW - pw) / 2f - headX + n * 40f * u
+                  val y = 12f * u - headY + n * 40f * u
+                  val p = Panel(web, x, y, pw, ph)
+                  panels.add(p)
+                  addView(web)
+                  active = p
+                  if (menuY < p.y + barH + p.h + 28f * u + ctrlH + sliderH) tuckLauncher()
+                  requestLayout()
+              }
+
+              fun removePanel(p: Panel) {
+                  panels.remove(p)
+                  removeView(p.web)
+                  p.web.destroy()
+                  active = panels.lastOrNull()
+              }
+
+              fun imgToEye(nx: Float, ny: Float): Pair<Float, Float> {
+                  val bw = width / 2f
+                  val bh = height.toFloat()
+                  val f = frame
+                  val fw = (f?.width ?: 4).toFloat()
+                  val fh = (f?.height ?: 3).toFloat()
+                  val eyeAspect = bw / bh
+                  val fa = fw / fh
+                  return if (fa > eyeAspect) {
+                      val vis = eyeAspect / fa
+                      Pair(((nx - (1f - vis) / 2f) / vis) * bw, ny * bh)
+                  } else {
+                      val vis = fa / eyeAspect
+                      Pair(nx * bw, ((ny - (1f - vis) / 2f) / vis) * bh)
+                  }
+              }
+
+              fun addHeadShift(sx: Float, sy: Float, smallW: Float) {
+                  val f = frame ?: return
+                  val bw = width / 2f
+                  val bh = height.toFloat()
+                  if (bw <= 0f || bh <= 0f) return
+                  val eyeAspect = bw / bh
+                  val fa = f.width.toFloat() / f.height
+                  val scale = if (fa > eyeAspect) bh / f.height else bw / f.width
+                  val k = f.width / smallW
+                  headX += sx * k * scale
+                  headY += sy * k * scale
+              }
+
+              private fun iconCx(i: Int): Float = menuX + padL + cell * ((i % 4) + 0.5f)
+              private fun iconCy(i: Int): Float = menuY + topStrip + 10f * u + rowH * (i / 4) + iconR
+
+              private fun actionWidth(): Float =
+                  (launcherW - 2f * padL - (actions.size - 1) * 10f * u) / actions.size
+
+              private fun actionCx(i: Int): Float = menuX + padL + actionWidth() * (i + 0.5f) + 10f * u * i
+
+              private fun ctrlRect(p: Panel): RectF {
+                  val left = p.x + (p.w - ctrlW) / 2f
+                  val top = p.y + barH + p.h + 10f * u
+                  return RectF(left, top, left + ctrlW, top + ctrlH)
+              }
+
+              private fun ctrlBtnCx(p: Panel, i: Int): Float =
+                  ctrlRect(p).left + 10f * u + ctrlBtnW * (i + 0.5f) + ctrlGap * i
+
+              fun hitTest(ex: Float, ey: Float, strict: Boolean = false): Hit? {
+                  val wx = ex - headX
+                  val wy = ey - headY
+
+                  val m = 12f * u
+                  if (wx >= menuX - m && wx <= menuX + launcherW + m &&
+                      wy >= menuY - m && wy <= menuY + launcherH + m
+                  ) {
+                      val ry = wy - menuY
+                      if (ry < topStrip) return if (strict) null else Hit.MenuMove
+                      if (ry >= actionsTop - 10f * u) {
+                          var best = 0
+                          var bd = Float.MAX_VALUE
+                          for (i in actions.indices) {
+                              val d = abs(actionCx(i) - wx)
+                              if (d < bd) { bd = d; best = i }
+                          }
+                          if (strict && abs(actionCx(best) - wx) > actionWidth() / 2f) return null
+                          return Hit.Btn(actions[best].id)
+                      }
+                      var best = 0
+                      var bd = Float.MAX_VALUE
+                      for (i in apps.indices) {
+                          val d = hypot(iconCx(i) - wx, iconCy(i) - wy)
+                          if (d < bd) { bd = d; best = i }
+                      }
+                      if (strict && bd > iconR * 1.4f) return null
+                      return Hit.Btn(apps[best].id)
+                  }
+
+                  for (k in panels.indices.reversed()) {
+                      val p = panels[k]
+
+                      val sr = sliderRect(p)
+                      if (wx >= sr.left && wx <= sr.right && wy >= sr.top && wy <= sr.bottom + 10f * u) {
+                          return Hit.Slider(p)
+                      }
+
+                      val cr = ctrlRect(p)
+                      val mm = if (strict) 0f else 10f * u
+                      if (wx >= cr.left - mm && wx <= cr.right + mm && wy >= cr.top - mm && wy <= cr.bottom + mm) {
+                          var best = 0
+                          var bd = Float.MAX_VALUE
+                          for (i in panelButtons.indices) {
+                              val d = abs(ctrlBtnCx(p, i) - wx)
+                              if (d < bd) { bd = d; best = i }
+                          }
+                          return Hit.PanBtn(p, panelButtons[best])
+                      }
+
+                      val right = p.x + p.w
+                      val bottom = p.y + barH + p.h
+                      if (wx < p.x || wx > right || wy < p.y || wy > bottom) continue
+                      return when {
+                          wx > right - cornerSize && wy > bottom - cornerSize -> Hit.Pan(p, Zone.CORNER)
+                          wy < p.y + barH -> Hit.Pan(p, Zone.BAR)
+                          else -> Hit.Pan(p, Zone.CONTENT)
+                      }
+                  }
+                  return null
+              }
+
+              private fun updateGaze(now: Long, ex: Float, ey: Float) {
+                  val g = hitTest(ex, ey, true)
+                  var key: String? = null
+                  if (g is Hit.Btn && g.id != "exit" && g.id != "closescr") key = "b:" + g.id
+                  if (g is Hit.PanBtn && g.id != "close") key = "p:" + System.identityHashCode(g.panel) + ":" + g.id
+                  if (key != gazeLocked) gazeLocked = null
+                  if (key != null && key == gazeLocked) {
+                      gazeProgress = 0f
+                      return
+                  }
+                  if (key == null) {
+                      gazeKey = null
+                      gazeProgress = 0f
+                      return
+                  }
+                  if (now < gazeCooldownUntil) {
+                      gazeProgress = 0f
+                      return
+                  }
+                  if (key != gazeKey) {
+                      gazeKey = key
+                      gazeStart = now
+                  }
+                  gazeProgress = ((now - gazeStart).toFloat() / GAZE_MS.toFloat()).coerceIn(0f, 1f)
+                  if (gazeProgress >= 1f && g != null) {
+                      gazeListener?.invoke(g)
+                      if (g is Hit.Btn) gazeLocked = key
+                      gazeCooldownUntil = now + 1500L
+                      gazeKey = null
+                      gazeProgress = 0f
+                  }
+              }
+
+              fun toLocal(p: Panel, ex: Float, ey: Float): Pair<Float, Float> {
+                  return Pair(
+                      (ex - headX - p.x) * p.cw / p.w,
+                      (ey - headY - (p.y + barH)) * p.ch / p.h
+                  )
+              }
+
+              fun bringToFront(p: Panel) {
+                  panels.remove(p)
+                  panels.add(p)
+                  active = p
+              }
+
+              fun beginDrag(p: Panel, ex: Float, ey: Float) {
+                  dragPanel = p
+                  offX = ex - headX - p.x
+                  offY = ey - headY - p.y
+              }
+
+              fun dragTo(ex: Float, ey: Float) {
+                  val p = dragPanel ?: return
+                  p.x = ex - headX - offX
+                  p.y = ey - headY - offY
+              }
+
+              fun endDrag() { dragPanel = null }
+
+              fun beginMenuDrag(ex: Float, ey: Float) {
+                  menuDrag = true
+                  menuOffX = ex - headX - menuX
+                  menuOffY = ey - headY - menuY
+              }
+
+              fun dragMenuTo(ex: Float, ey: Float) {
+                  if (!menuDrag) return
+                  menuX = ex - headX - menuOffX
+                  menuY = ey - headY - menuOffY
+              }
+
+              fun endMenuDrag() { menuDrag = false }
+
+              fun beginResize(p: Panel) { resizePanel = p }
+
+              fun resizeTo(ex: Float, ey: Float) {
+                  val p = resizePanel ?: return
+                  p.w = (ex - headX - p.x).coerceAtLeast(240f * u)
+                  p.h = (ey - headY - p.y - barH).coerceAtLeast(160f * u)
+              }
+
+              fun endResize() {
+                  val p = resizePanel
+                  resizePanel = null
+                  if (p != null) {
+                      p.cw = (p.w * PAGE_SCALE).toInt()
+                      p.ch = (p.h * PAGE_SCALE).toInt()
+                      requestLayout()
+                  }
+              }
+
+              fun movePanel(p: Panel, dir: Int) {
+                  p.x += dir * 60f * u
+              }
+
+              private val sliderH: Float get() = 44f * u
+              private val minPanelW: Float get() = width / 2f * 0.35f
+              private val maxPanelW: Float get() = width / 2f * 1.0f
+              private var distPanel: Panel? = null
+
+              private fun sliderRect(p: Panel): RectF {
+                  val cr = ctrlRect(p)
+                  return RectF(cr.left, cr.bottom + 8f * u, cr.right, cr.bottom + 8f * u + sliderH)
+              }
+
+              fun beginDistance(p: Panel, ex: Float) {
+                  distPanel = p
+                  distanceTo(ex)
+              }
+
+              fun distanceTo(ex: Float) {
+                  val p = distPanel ?: return
+                  val r = sliderRect(p)
+                  val t = ((ex - headX - r.left - 70f * u) / (r.width() - 140f * u)).coerceIn(0f, 1f)
+                  val nw = minPanelW + t * (maxPanelW - minPanelW)
+                  val nh = p.h * nw / p.w
+                  p.x += (p.w - nw) / 2f
+                  p.y += p.h - nh
+                  p.w = nw
+                  p.h = nh
+              }
+
+              fun endDistance() { distPanel = null }
+
+              override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+                  val w = MeasureSpec.getSize(widthSpec)
+                  val h = MeasureSpec.getSize(heightSpec)
+                  for (p in panels) {
+                      p.web.measure(
+                          MeasureSpec.makeMeasureSpec(p.cw.coerceAtLeast(100), MeasureSpec.EXACTLY),
+                          MeasureSpec.makeMeasureSpec(p.ch.coerceAtLeast(100), MeasureSpec.EXACTLY)
+                      )
+                  }
+                  setMeasuredDimension(w, h)
+              }
+
+              override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                  for (p in panels) {
+                      p.web.layout(0, 0, p.cw.coerceAtLeast(100), p.ch.coerceAtLeast(100))
+                  }
+              }
+
+              private fun drawAppIcon(canvas: Canvas, id: String, cx: Float, cy: Float, r: Float) {
+                  when (id) {
+                      "yt" -> {
+                          iconFill.color = Color.rgb(255, 0, 0)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          path.reset()
+                          path.moveTo(cx - 0.3f * r, cy - 0.45f * r)
+                          path.lineTo(cx - 0.3f * r, cy + 0.45f * r)
+                          path.lineTo(cx + 0.5f * r, cy)
+                          path.close()
+                          iconFill.color = Color.WHITE
+                          canvas.drawPath(path, iconFill)
+                      }
+                      "tt" -> {
+                          iconFill.color = Color.rgb(20, 20, 20)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconText.color = Color.WHITE
+                          iconText.textSize = r * 0.8f
+                          canvas.drawText("TT", cx, cy + r * 0.28f, iconText)
+                      }
+                      "ig" -> {
+                          iconFill.color = Color.rgb(193, 53, 132)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconStroke.strokeWidth = r * 0.12f
+                          canvas.drawRoundRect(
+                              RectF(cx - 0.5f * r, cy - 0.5f * r, cx + 0.5f * r, cy + 0.5f * r),
+                              r * 0.28f, r * 0.28f, iconStroke
+                          )
+                          canvas.drawCircle(cx, cy, r * 0.22f, iconStroke)
+                          iconFill.color = Color.WHITE
+                          canvas.drawCircle(cx + 0.3f * r, cy - 0.3f * r, r * 0.06f, iconFill)
+                      }
+                      "wa" -> {
+                          iconFill.color = Color.rgb(37, 211, 102)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconText.color = Color.WHITE
+                          iconText.textSize = r * 0.75f
+                          canvas.drawText("WA", cx, cy + r * 0.27f, iconText)
+                      }
+                      "gpt" -> {
+                          iconFill.color = Color.rgb(16, 163, 127)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconText.color = Color.WHITE
+                          iconText.textSize = r * 0.62f
+                          canvas.drawText("GPT", cx, cy + r * 0.22f, iconText)
+                      }
+                      "gem" -> {
+                          iconFill.color = Color.rgb(66, 133, 244)
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          val a = 0.62f * r
+                          path.reset()
+                          path.moveTo(cx, cy - a)
+                          path.quadTo(cx, cy, cx + a, cy)
+                          path.quadTo(cx, cy, cx, cy + a)
+                          path.quadTo(cx, cy, cx - a, cy)
+                          path.quadTo(cx, cy, cx, cy - a)
+                          path.close()
+                          iconFill.color = Color.WHITE
+                          canvas.drawPath(path, iconFill)
+                      }
+                      "google" -> {
+                          iconFill.color = Color.WHITE
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconText.color = Color.rgb(66, 133, 244)
+                          iconText.textSize = r * 1.1f
+                          canvas.drawText("G", cx, cy + r * 0.38f, iconText)
+                      }
+                      else -> {
+                          iconFill.color = Color.WHITE
+                          canvas.drawCircle(cx, cy, r, iconFill)
+                          iconText.color = Color.BLACK
+                          iconText.textSize = r * 1.0f
+                          canvas.drawText("W", cx, cy + r * 0.35f, iconText)
+                      }
+                  }
+              }
+
+              private fun drawGlyph(canvas: Canvas, id: String, cx: Float, cy: Float, s: Float) {
+                  glyphPaint.strokeWidth = s * 0.28f
+                  when (id) {
+                      "back" -> {
+                          canvas.drawLine(cx + 0.4f * s, cy - s, cx - 0.5f * s, cy, glyphPaint)
+                          canvas.drawLine(cx - 0.5f * s, cy, cx + 0.4f * s, cy + s, glyphPaint)
+                      }
+                      "fwd" -> {
+                          canvas.drawLine(cx - 0.4f * s, cy - s, cx + 0.5f * s, cy, glyphPaint)
+                          canvas.drawLine(cx + 0.5f * s, cy, cx - 0.4f * s, cy + s, glyphPaint)
+                      }
+                      "up" -> {
+                          canvas.drawLine(cx - s, cy + 0.4f * s, cx, cy - 0.5f * s, glyphPaint)
+                          canvas.drawLine(cx, cy - 0.5f * s, cx + s, cy + 0.4f * s, glyphPaint)
+                      }
+                      "down" -> {
+                          canvas.drawLine(cx - s, cy - 0.4f * s, cx, cy + 0.5f * s, glyphPaint)
+                          canvas.drawLine(cx, cy + 0.5f * s, cx + s, cy - 0.4f * s, glyphPaint)
+                      }
+                      "left", "right" -> {
+                          val d = if (id == "left") -1f else 1f
+                          canvas.drawLine(cx - s, cy, cx + s, cy, glyphPaint)
+                          canvas.drawLine(cx + d * s, cy, cx + d * 0.2f * s, cy - 0.7f * s, glyphPaint)
+                          canvas.drawLine(cx + d * s, cy, cx + d * 0.2f * s, cy + 0.7f * s, glyphPaint)
+                      }
+                      "mic" -> {
+                          canvas.drawRoundRect(
+                              RectF(cx - 0.4f * s, cy - 1.0f * s, cx + 0.4f * s, cy + 0.3f * s),
+                              0.4f * s, 0.4f * s, glyphPaint
+                          )
+                          canvas.drawArc(
+                              RectF(cx - 0.8f * s, cy - 0.5f * s, cx + 0.8f * s, cy + 0.9f * s),
+                              0f, 180f, false, glyphPaint
+                          )
+                          canvas.drawLine(cx, cy + 0.9f * s, cx, cy + 1.2f * s, glyphPaint)
+                      }
+                      else -> {
+                          canvas.drawLine(cx - 0.8f * s, cy - 0.8f * s, cx + 0.8f * s, cy + 0.8f * s, glyphPaint)
+                          canvas.drawLine(cx + 0.8f * s, cy - 0.8f * s, cx - 0.8f * s, cy + 0.8f * s, glyphPaint)
+                      }
+                  }
+              }
+
+              override fun dispatchDraw(canvas: Canvas) {
+                  val bw = width / 2f
+                  val bh = height.toFloat()
+                  if (bw <= 0f || bh <= 0f) return
+                  val uu = u
+
+                  val now = SystemClock.uptimeMillis()
+                  val interval = if (now < fastUntil) 33L else 120L
+                  for (p in panels) {
+                      val w = p.w.toInt().coerceAtLeast(100)
+                      val h = p.h.toInt().coerceAtLeast(100)
+                      var b = p.bmp
+                      var fresh = false
+                      if (b == null || b.width != w || b.height != h) {
+                          b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                          p.bmp = b
+                          p.cv = Canvas(b)
+                          fresh = true
+                      }
+                      val sx = p.x + headX
+                      val sy = p.y + headY
+                      val visible = sx + p.w > -50f && sx < bw + 50f && sy + barH + p.h > 0f && sy < bh
+                      if (fresh || (visible && now - p.lastDraw >= interval)) {
+                          b.eraseColor(Color.WHITE)
+                          val c = p.cv!!
+                          c.save()
+                          c.scale(w.toFloat() / p.web.width.coerceAtLeast(1), h.toFloat() / p.web.height.coerceAtLeast(1))
+                          c.translate(-p.web.scrollX.toFloat(), -p.web.scrollY.toFloat())
+                          p.web.draw(c)
+                          c.restore()
+                          p.lastDraw = now
+                      }
+                  }
+
+                  fpsCount++
+                  if (now - fpsT0 >= 1000L) {
+                      uiFps = fpsCount * 1000f / (now - fpsT0)
+                      fpsCount = 0
+                      fpsT0 = now
+                  }
+
+                  updateGaze(now, bw / 2f, bh / 2f)
+
+                  val f = frame
+                  val handPts = hand?.map { imgToEye(it.first, it.second) }
+                  val hx = headX
+                  val hy = headY
+                  val bar = barH
+
+                  for (eye in 0..1) {
+                      val ox = eye * bw
+                      val shift = if (eye == 0) -separationPx else separationPx
+                      canvas.save()
+                      canvas.clipRect(ox, 0f, ox + bw, bh)
+
+                      if (envIndex != Environments.FOREST && f != null) {
+                          val eyeAspect = bw / bh
+                          val fa = f.width.toFloat() / f.height
+                          val src = if (fa > eyeAspect) {
+                              val sw = f.height * eyeAspect
+                              val l = (f.width - sw) / 2f
+                              Rect(l.toInt(), 0, (l + sw).toInt(), f.height)
+                          } else {
+                              val sh = f.width / eyeAspect
+                              val t = (f.height - sh) / 2f
+                              Rect(0, t.toInt(), f.width, (t + sh).toInt())
+                          }
+                          canvas.drawBitmap(f, src, RectF(ox, 0f, ox + bw, bh), bitmapPaint)
+                      } else {
+                          canvas.drawColor(Color.BLACK)
+                      }
+                      if (envIndex != 0) {
+                          Environments.draw(canvas, envIndex, ox, bw, bh, hx - fxX, hy - fxY, (now % 600000L) / 1000f)
+                      }
+
+                      for (p in panels) {
+                          val b = p.bmp ?: continue
+                          val x =
