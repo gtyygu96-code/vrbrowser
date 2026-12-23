@@ -1,0 +1,1928 @@
+name: VR 72
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/example/vrbrowser
+          cat > settings.gradle.kts << 'EOF_FILE'
+          pluginManagement {
+          repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+          repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VRBrowser"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts << 'EOF_FILE'
+          plugins {
+          id("com.android.application") version "8.5.2" apply false
+          id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties << 'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          cat > app/build.gradle.kts << 'EOF_FILE'
+          plugins {
+          id("com.android.application")
+          id("org.jetbrains.kotlin.android")
+          }
+          android {
+          namespace = "com.example.vrbrowser"
+          compileSdk = 34
+          defaultConfig {
+          applicationId = "com.example.vrbrowser"
+          minSdk = 26
+          targetSdk = 34
+          versionCode = 1
+          versionName = "1.0"
+          }
+          compileOptions {
+          sourceCompatibility = JavaVersion.VERSION_17
+          targetCompatibility = JavaVersion.VERSION_17
+          }
+          kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+          implementation("androidx.core:core-ktx:1.13.1")
+          implementation("androidx.appcompat:appcompat:1.7.0")
+          implementation("com.google.mediapipe:tasks-vision:0.10.14")
+          implementation("androidx.camera:camera-core:1.3.4")
+          implementation("androidx.camera:camera-camera2:1.3.4")
+          implementation("androidx.camera:camera-lifecycle:1.3.4")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.CAMERA" />
+          <uses-permission android:name="android.permission.INTERNET" />
+          <uses-permission android:name="android.permission.RECORD_AUDIO" />
+          <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+          <uses-feature android:name="android.hardware.camera" android:required="false" />
+          <application
+          android:label="VR Browser"
+          android:theme="@style/Theme.AppCompat.NoActionBar"
+          android:usesCleartextTraffic="true">
+          <activity
+          android:name=".MainActivity"
+          android:exported="true"
+          android:screenOrientation="sensorLandscape"
+          android:configChanges="orientation|screenSize|keyboardHidden">
+          <intent-filter>
+          <action android:name="android.intent.action.MAIN" />
+          <category android:name="android.intent.category.LAUNCHER" />
+          </intent-filter>
+          </activity>
+          </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/MainActivity.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.ActivityInfo
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
+          import android.graphics.RectF
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.util.Size
+          import android.view.InputDevice
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputConnection
+          import org.json.JSONObject
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.core.view.doOnLayout
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.core.Delegate
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.Locale
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+          import kotlin.math.hypot
+          class VrWebView(context: android.content.Context) : WebView(context) {
+          override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null
+          }
+          class MainActivity : AppCompatActivity() {
+          private val GOOGLE = "https://www.google.com"
+          private lateinit var stereo: StereoLayout
+          private var landmarker: HandLandmarker? = null    // يُستخدم على خيط الكشف فقط
+          private lateinit var executor: ExecutorService    // خيط الكاميرا
+          private lateinit var detector: ExecutorService    // خيط كشف اليد (منفصل حتى لا يُبطئ الكاميرا)
+          @Volatile private var detecting = false
+          @Volatile private var lastMask: RectF? = null
+          @Volatile private var detMs = 0L
+          @Volatile private var handFps = 0f
+          @Volatile private var headMs = 0L
+          private var handFrames = 0
+          private var useGpu = true
+          private var handT0 = 0L
+          private val tracker = HeadTracker()
+          private var touching = false
+          private var mode = 0   // 1 نقر داخل الشاشة، 2 تحريك، 3 تغيير حجم، 4 زر، 5 تحريك القائمة
+          private var touchPanel: StereoLayout.Panel? = null
+          private var downTime = 0L
+          private var cx = 0f
+          private var cy = 0f
+          private var pressX = 0f
+          private var pressY = 0f
+          private var swiping = false
+          private var lostFrames = 0
+          private var camFrames = 0
+          private var camT0 = 0L
+          private var recognizer: SpeechRecognizer? = null
+          private var listening = false
+          private var voicePanel: StereoLayout.Panel? = null
+          private val permissionLauncher =
+          registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+          if (ok) startCamera()
+          }
+          private val audioPermissionLauncher =
+          registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+          if (ok) startVoice() else stereo.showToast("لم يتم السماح بالميكروفون")
+          }
+          override fun onCreate(savedInstanceState: Bundle?) {
+          super.onCreate(savedInstanceState)
+          requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+          window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+          WindowCompat.setDecorFitsSystemWindows(window, false)
+          WindowInsetsControllerCompat(window, window.decorView).apply {
+          hide(WindowInsetsCompat.Type.systemBars())
+          systemBarsBehavior =
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+          }
+          stereo = StereoLayout(this)
+          setContentView(stereo)
+          stereo.gazeListener = { hit ->
+          if (hit is StereoLayout.Hit.Key) {
+          pressKey(hit.key)
+          } else if (hit is StereoLayout.Hit.Btn) {
+          runButton(hit.id)
+          } else if (hit is StereoLayout.Hit.PanBtn) {
+          stereo.active = hit.panel
+          runPanelButton(hit.panel, hit.id)
+          }
+          }
+          stereo.doOnLayout { stereo.arrangeFront() }
+          stereo.postDelayed(focusCheck, 1000L)
+          executor = Executors.newSingleThreadExecutor()
+          detector = Executors.newSingleThreadExecutor()
+          if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+          == PackageManager.PERMISSION_GRANTED
+          ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+          }
+          private var inputFocused = false
+          private val focusCheck = object : Runnable {
+          override fun run() {
+          val p = stereo.active
+          if (p != null) {
+          p.web.evaluateJavascript(
+          "(function(){var e=document.activeElement;if(!e)return false;" +
+          "if(e.isContentEditable||e.tagName==='TEXTAREA')return true;" +
+          "return e.tagName==='INPUT'&&!/^(button|submit|checkbox|radio|range|file|image|reset|color)$/.test(e.type)})()"
+          ) { r ->
+          val now = r == "true"
+          if (now && !inputFocused) stereo.openKeyboard(p)
+          if (!now && inputFocused) stereo.closeKeyboard()
+          inputFocused = now
+          }
+          }
+          stereo.postDelayed(this, 400L)
+          }
+          }
+          private fun pressKey(key: String) {
+          if (key == "close") { stereo.closeKeyboard(); return }
+          if (stereo.changeKeyboard(key)) return
+          val p = stereo.kbTarget ?: return
+          if (!stereo.panels.contains(p)) { stereo.closeKeyboard(); return }
+          p.web.requestFocus()
+          when (key) {
+          "enter" -> {
+          p.web.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+          p.web.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+          }
+          "del" -> p.web.evaluateJavascript("document.execCommand('delete')", null)
+          else -> {
+          val text = if (key == "space") " " else key
+          p.web.evaluateJavascript("document.execCommand('insertText',false," + JSONObject.quote(text) + ")", null)
+          }
+          }
+          }
+          private fun createWeb(url: String): WebView {
+          return VrWebView(this).apply {
+          settings.javaScriptEnabled = true
+          settings.domStorageEnabled = true
+          settings.mediaPlaybackRequiresUserGesture = false
+          settings.useWideViewPort = true
+          settings.loadWithOverviewMode = true
+          webViewClient = WebViewClient()
+          if (url.contains("roblox")) {
+          settings.userAgentString = settings.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
+          android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+          }
+          loadUrl(url)
+          }
+          }
+          private fun buildLandmarker(): HandLandmarker {
+          val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
+          .setDelegate(if (useGpu) Delegate.GPU else Delegate.CPU).build()
+          val opts = HandLandmarker.HandLandmarkerOptions.builder()
+          .setBaseOptions(base)
+          .setRunningMode(RunningMode.VIDEO)
+          .setNumHands(1)
+          .setMinHandDetectionConfidence(0.5f)
+          .setMinHandPresenceConfidence(0.5f)
+          .setMinTrackingConfidence(0.5f)
+          .build()
+          return HandLandmarker.createFromOptions(this, opts)
+          }
+          private fun ensureLandmarker(): HandLandmarker {
+          val existing = landmarker
+          if (existing != null) return existing
+          val created = try {
+          buildLandmarker()
+          } catch (e: Exception) {
+          useGpu = false   // الجوال لا يدعم المعالج الرسومي
+          buildLandmarker()
+          }
+          landmarker = created
+          return created
+          }
+          private fun startCamera() {
+          val future = ProcessCameraProvider.getInstance(this)
+          future.addListener({
+          val provider = future.get()
+          val analysis = ImageAnalysis.Builder()
+          .setTargetResolution(Size(640, 480))
+          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+          .build()
+          analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
+          provider.unbindAll()
+          provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+          }, ContextCompat.getMainExecutor(this))
+          }
+          private fun analyze(proxy: ImageProxy) {
+          try {
+          val raw = proxy.toBitmap()
+          val rot = proxy.imageInfo.rotationDegrees
+          val m = Matrix()
+          m.postRotate(rot.toFloat())
+          val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, false)
+          stereo.frame = upright
+          camFrames++
+          val nowMs = SystemClock.uptimeMillis()
+          if (nowMs - camT0 >= 1000L) {
+          stereo.camFps = camFrames * 1000f / (nowMs - camT0)
+          camFrames = 0
+          camT0 = nowMs
+          }
+          if (!detecting) {
+          detecting = true
+          try {
+          detector.execute { detectHand(upright) }
+          } catch (e: Exception) {
+          detecting = false
+          }
+          }
+          val t1 = SystemClock.uptimeMillis()
+          val shift = tracker.update(upright, lastMask)
+          if (shift != null) {
+          stereo.addHeadShift(shift.first, shift.second, HeadTracker.W.toFloat())
+          }
+          headMs = SystemClock.uptimeMillis() - t1
+          stereo.stats = "hand " + handFps.toInt() + "/s det " + detMs + "ms head " + headMs + "ms"
+          } catch (e: Exception) {
+          } finally {
+          proxy.close()
+          }
+          }
+          private fun detectHand(img: Bitmap) {
+          try {
+          val lm = ensureLandmarker()
+          val mpImage = BitmapImageBuilder(img).build()
+          val t0 = SystemClock.uptimeMillis()
+          val result = lm.detectForVideo(mpImage, t0)
+          detMs = SystemClock.uptimeMillis() - t0
+          val hand = result.landmarks().firstOrNull()
+          lastMask = computeMask(hand)
+          handFrames++
+          val now = SystemClock.uptimeMillis()
+          if (now - handT0 >= 1000L) {
+          handFps = handFrames * 1000f / (now - handT0)
+          handFrames = 0
+          handT0 = now
+          }
+          runOnUiThread { onHand(hand) }
+          } catch (e: Exception) {
+          if (useGpu) {   // فشل المعالج الرسومي: نرجع للمعالج العادي
+          useGpu = false
+          landmarker?.close()
+          landmarker = null
+          }
+          } finally {
+          detecting = false
+          }
+          }
+          private fun computeMask(hand: List<NormalizedLandmark>?): RectF? {
+          if (hand == null) return null
+          var x0 = 1f
+          var y0 = 1f
+          var x1 = 0f
+          var y1 = 0f
+          for (p in hand) {
+          x0 = minOf(x0, p.x())
+          y0 = minOf(y0, p.y())
+          x1 = maxOf(x1, p.x())
+          y1 = maxOf(y1, p.y())
+          }
+          return RectF(
+          (x0 - 0.05f) * HeadTracker.W, (y0 - 0.05f) * HeadTracker.H,
+          (x1 + 0.05f) * HeadTracker.W, (y1 + 0.05f) * HeadTracker.H
+          )
+          }
+          private fun onHand(hand: List<NormalizedLandmark>?) {
+          if (hand == null) {
+          lostFrames++
+          if (lostFrames > 6) {
+          releaseTouch()
+          stereo.hand = null
+          stereo.hover = null
+          stereo.cursorX = -1f
+          stereo.pinching = false
+          }
+          return
+          }
+          lostFrames = 0
+          stereo.hand = hand.map { Pair(it.x(), it.y()) }
+          val tip = hand[8]      // رأس السبابة
+          val thumb = hand[4]    // رأس الإبهام
+          val wrist = hand[0]
+          val mid = hand[9]
+          val handSize = hypot(wrist.x() - mid.x(), wrist.y() - mid.y())
+          val d = hypot(tip.x() - thumb.x(), tip.y() - thumb.y())
+          val threshold = if (touching) 0.60f else 0.40f   // لتثبيت القرصة وتسهيلها
+          val pinch = d < threshold * handSize
+          stereo.pinchRatio = d / (0.40f * handSize)
+          val c = stereo.imgToEye((tip.x() + thumb.x()) / 2f, (tip.y() + thumb.y()) / 2f)
+          if (stereo.cursorX < 0f) { cx = c.first; cy = c.second }
+          val dx = c.first - cx
+          val dy = c.second - cy
+          val alpha = (0.55f + hypot(dx, dy) / 50f).coerceAtMost(0.97f)
+          cx += dx * alpha
+          cy += dy * alpha
+          stereo.cursorX = cx
+          stereo.cursorY = cy
+          stereo.pinching = pinch
+          val hit = stereo.hitTest(cx, cy)
+          stereo.hover = hit
+          if (!touching && hit is StereoLayout.Hit.Pan) stereo.active = hit.panel
+          if (pinch && !touching) {
+          if (hit != null) {
+          touching = true
+          when (hit) {
+          is StereoLayout.Hit.Btn -> {
+          mode = 4
+          stereo.pressed = hit.id
+          runButton(hit.id)
+          }
+          StereoLayout.Hit.MenuMove -> {
+          mode = 5
+          stereo.beginMenuDrag(cx, cy)
+          }
+          is StereoLayout.Hit.Key -> {
+          mode = 4
+          stereo.pressed = "k:" + hit.key
+          pressKey(hit.key)
+          }
+          is StereoLayout.Hit.Slider -> {
+          mode = 6
+          stereo.beginDistance(hit.panel, cx)
+          }
+          is StereoLayout.Hit.PanBtn -> {
+          mode = 4
+          stereo.active = hit.panel
+          runPanelButton(hit.panel, hit.id)
+          }
+          is StereoLayout.Hit.Pan -> {
+          touchPanel = hit.panel
+          stereo.bringToFront(hit.panel)
+          hit.panel.web.requestFocus()
+          when (hit.zone) {
+          StereoLayout.Zone.CONTENT -> { mode = 1; pressX = cx; pressY = cy; swiping = false; sendTouch(MotionEvent.ACTION_DOWN) }
+          StereoLayout.Zone.BAR -> { mode = 2; stereo.beginDrag(hit.panel, cx, cy) }
+          StereoLayout.Zone.CORNER -> { mode = 3; stereo.beginResize(hit.panel) }
+          }
+          }
+          }
+          }
+          } else if (pinch && touching) {
+          when (mode) {
+          1 -> {
+          if (!swiping) swiping = true
+          if (swiping) sendTouch(MotionEvent.ACTION_MOVE)
+          }
+          2 -> stereo.dragTo(cx, cy)
+          3 -> stereo.resizeTo(cx, cy)
+          5 -> stereo.dragMenuTo(cx, cy)
+          6 -> stereo.distanceTo(cx)
+          }
+          } else if (!pinch && touching) {
+          releaseTouch()
+          }
+          }
+          private fun releaseTouch() {
+          if (!touching) return
+          when (mode) {
+          1 -> { sendTouch(MotionEvent.ACTION_UP); if (!stereo.kbOpen) inputFocused = false }
+          2 -> stereo.endDrag()
+          3 -> stereo.endResize()
+          5 -> stereo.endMenuDrag()
+          6 -> stereo.endDistance()
+          }
+          stereo.pressed = null
+          touching = false
+          mode = 0
+          }
+          private fun sendTouch(action: Int) {
+          val p = touchPanel ?: return
+          stereo.boostWeb()
+          val (x, y) = stereo.toLocal(p, cx, cy)
+          val now = SystemClock.uptimeMillis()
+          if (action == MotionEvent.ACTION_DOWN) downTime = now
+          val ev = MotionEvent.obtain(downTime, now, action, x, y, 0)
+          ev.source = InputDevice.SOURCE_TOUCHSCREEN
+          p.web.dispatchTouchEvent(ev)
+          ev.recycle()
+          }
+          private fun loadInActive(url: String) {
+          val a = stereo.active
+          if (a == null) stereo.addPanel(createWeb(url)) else a.web.loadUrl(url)
+          }
+          private fun runButton(id: String) {
+          when (id) {
+          "newscr" -> stereo.addPanel(createWeb(GOOGLE))
+          "front" -> stereo.arrangeFront()
+          "env" -> {
+          val envName = stereo.cycleEnvironment()
+          stereo.showToast("البيئة: " + envName)
+          }
+          "closescr" -> stereo.active?.let { stereo.removePanel(it) }
+          "exit" -> finish()
+          else -> {
+          val url = stereo.urlFor(id)
+          if (url != null) loadInActive(url)
+          }
+          }
+          }
+          private fun video(p: StereoLayout.Panel, command: String) {
+          p.web.evaluateJavascript("(function(){var v=document.querySelector('video');if(v){$command}})()", null)
+          }
+          private val VIDEO_FILL = "(function(){var v=document.querySelector('video');if(!v)return;" +
+          "v.dataset.vr=v.getAttribute('style')||'';" +
+          "v.setAttribute('style','position:fixed!important;left:0!important;top:0!important;width:100vw!important;" +
+          "height:100vh!important;z-index:2147483647!important;background:#000;object-fit:contain!important')})()"
+          private val VIDEO_RESTORE = "(function(){var v=document.querySelector('video');" +
+          "if(v&&v.dataset.vr!==undefined)v.setAttribute('style',v.dataset.vr)})()"
+          private fun runPanelButton(p: StereoLayout.Panel, id: String) {
+          when (id) {
+          "back" -> if (p.web.canGoBack()) p.web.goBack()
+          "fwd" -> if (p.web.canGoForward()) p.web.goForward()
+          "up" -> p.web.pageUp(false)
+          "down" -> p.web.pageDown(false)
+          "mic" -> { voicePanel = p; startVoice() }
+          "kb" -> if (stereo.kbOpen) stereo.closeKeyboard() else stereo.openKeyboard(p)
+          "close" -> stereo.removePanel(p)
+          "full" -> {
+          stereo.toggleCinema(p)
+          p.web.evaluateJavascript(if (p.full) VIDEO_FILL else VIDEO_RESTORE, null)
+          }
+          "play" -> video(p, "v.paused?v.play():v.pause()")
+          "rew" -> video(p, "v.currentTime-=10")
+          "ff" -> video(p, "v.currentTime+=10")
+          "left" -> stereo.movePanel(p, -1)
+          "right" -> stereo.movePanel(p, 1)
+          }
+          }
+          private fun startVoice() {
+          if (listening) return
+          if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+          != PackageManager.PERMISSION_GRANTED
+          ) {
+          audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+          return
+          }
+          if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+          stereo.showToast("البحث الصوتي غير متوفر على هذا الجوال")
+          return
+          }
+          if (recognizer == null) {
+          val r = SpeechRecognizer.createSpeechRecognizer(this)
+          r.setRecognitionListener(object : RecognitionListener {
+          override fun onReadyForSpeech(params: Bundle?) {}
+          override fun onBeginningOfSpeech() {}
+          override fun onRmsChanged(rmsdB: Float) {}
+          override fun onBufferReceived(buffer: ByteArray?) {}
+          override fun onEndOfSpeech() {}
+          override fun onEvent(eventType: Int, params: Bundle?) {}
+          override fun onPartialResults(partialResults: Bundle?) {}
+          override fun onError(error: Int) {
+          listening = false
+          stereo.showToast("لم أسمع شيئًا، حاول مرة أخرى")
+          }
+          override fun onResults(results: Bundle?) {
+          listening = false
+          val text = results
+          ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+          ?.firstOrNull()
+          if (text.isNullOrBlank()) {
+          stereo.showToast("لم أسمع شيئًا، حاول مرة أخرى")
+          } else {
+          searchFor(text)
+          }
+          }
+          })
+          recognizer = r
+          }
+          val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+          }
+          listening = true
+          stereo.showToast("تكلم الآن...", 8000L)
+          recognizer?.startListening(intent)
+          }
+          private fun searchFor(text: String) {
+          val q = Uri.encode(text)
+          var panel = voicePanel
+          if (panel == null || !stereo.panels.contains(panel)) panel = stereo.active
+          val host = Uri.parse(panel?.web?.url ?: "").host ?: ""
+          val url = if (host.contains("youtube")) {
+          "https://m.youtube.com/results?search_query=$q"
+          } else {
+          "https://www.google.com/search?q=$q"
+          }
+          if (panel == null) stereo.addPanel(createWeb(url)) else panel.web.loadUrl(url)
+          stereo.showToast("بحث: $text")
+          }
+          override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+          return when (keyCode) {
+          KeyEvent.KEYCODE_VOLUME_DOWN -> {
+          val w = stereo.active?.web
+          if (w != null && w.canGoBack()) w.goBack()
+          true
+          }
+          KeyEvent.KEYCODE_VOLUME_UP -> { stereo.toggleLauncher(); true }
+          else -> if (KeyEvent.isGamepadButton(keyCode)) true else super.onKeyDown(keyCode, event)
+          }
+          }
+          override fun onDestroy() {
+          super.onDestroy()
+          stereo.removeCallbacks(focusCheck)
+          recognizer?.destroy()
+          detector.execute { landmarker?.close() }
+          detector.shutdown()
+          executor.shutdown()
+          }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/StereoLayout.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.graphics.RectF
+          import android.os.SystemClock
+          import android.view.ViewGroup
+          import android.webkit.WebView
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          /**
+          * شاشات وقائمة تطبيقات تطفو فوق صورة الكاميرا الحقيقية، لكل عين نسخة.
+          * كل شيء مثبت في مكانه بالعالم (لا يتحرك عند تحريك الرأس).
+          * - قائمة التطبيقات: اقرص على الشريط العلوي لها واسحب لتحريكها.
+          * - الشريط العلوي لكل شاشة: اقرص واسحب لتحريكها.
+          * - المربع السماوي في الزاوية السفلى اليمنى: اقرص واسحب لتغيير الحجم.
+          * - الشريط تحت الشاشة: رجوع، تقدم، أعلى، أسفل، ميكروفون، إغلاق.
+          * - داخل الشاشة: القرص = نقر / تمرير.
+          */
+          class StereoLayout(context: Context) : ViewGroup(context) {
+          class Panel(val web: WebView, var x: Float, var y: Float, var w: Float, var h: Float) {
+          var cw = (w * PAGE_SCALE).toInt()   // الصفحة أكبر من الشاشة ثم تُصغَّر
+          var ch = (h * PAGE_SCALE).toInt()
+          var bmp: Bitmap? = null
+          var cv: Canvas? = null
+          var live = false     // ألعاب وفيديو: تُرسم مباشرة (مسطحة) حتى لا تطلع سوداء
+          var full = false     // وضع السينما
+          var before: FloatArray? = null
+          var lastDraw = 0L    // آخر مرة نُسخت فيها الصفحة إلى صورة
+          }
+          enum class Zone { CONTENT, BAR, CORNER }
+          sealed class Hit {
+          class Btn(val id: String) : Hit()
+          object MenuMove : Hit()
+          class PanBtn(val panel: Panel, val id: String) : Hit()
+          class Slider(val panel: Panel) : Hit()
+          class Key(val key: String) : Hit()
+          class Pan(val panel: Panel, val zone: Zone) : Hit()
+          }
+          class AppItem(val id: String, val label: String, val url: String)
+          class Action(val id: String, val label: String)
+          companion object {
+          const val PAGE_SCALE = 2.0f
+          const val CURVE = 0.08f
+          private const val SLICES = 24
+          private val LIVE_SITES = listOf("crazygames", "bloxd", "youtube", "tiktok", "roblox")
+          private const val GAZE_MS = 1000L
+          private val BONES = arrayOf(
+          intArrayOf(0, 1), intArrayOf(1, 2), intArrayOf(2, 3), intArrayOf(3, 4),
+          intArrayOf(0, 5), intArrayOf(5, 6), intArrayOf(6, 7), intArrayOf(7, 8),
+          intArrayOf(5, 9), intArrayOf(9, 10), intArrayOf(10, 11), intArrayOf(11, 12),
+          intArrayOf(9, 13), intArrayOf(13, 14), intArrayOf(14, 15), intArrayOf(15, 16),
+          intArrayOf(13, 17), intArrayOf(17, 18), intArrayOf(18, 19), intArrayOf(19, 20),
+          intArrayOf(0, 17)
+          )
+          }
+          val apps = listOf(
+          AppItem("yt", "YouTube", "https://m.youtube.com"),
+          AppItem("tt", "TikTok", "https://www.tiktok.com"),
+          AppItem("ig", "Instagram", "https://www.instagram.com"),
+          AppItem("wa", "WhatsApp", "https://web.whatsapp.com"),
+          AppItem("gpt", "ChatGPT", "https://chatgpt.com"),
+          AppItem("gem", "Gemini", "https://gemini.google.com"),
+          AppItem("google", "Google", "https://www.google.com"),
+          AppItem("wiki", "Wikipedia", "https://www.wikipedia.org"),
+          AppItem("cg", "CrazyGames", "https://www.crazygames.com"),
+          AppItem("bx", "Bloxd.io", "https://bloxd.io"),
+          AppItem("rb", "Roblox", "https://www.roblox.com")
+          )
+          val actions = listOf(
+          Action("newscr", "شاشة جديدة"),
+          Action("front", "رتب قدامي"),
+          Action("env", "البيئة"),
+          Action("closescr", "إغلاق"),
+          Action("exit", "خروج")
+          )
+          private val normalButtons = listOf("back", "fwd", "up", "down", "left", "right", "kb", "mic", "full", "close")
+          private val cinemaButtons = listOf("rew", "play", "ff", "kb", "full", "close")
+          private fun buttonsOf(p: Panel) = if (p.full) cinemaButtons else normalButtons
+          fun urlFor(id: String): String? = apps.firstOrNull { it.id == id }?.url
+          private val u: Float get() = (height / 1080f * 1.2f).coerceIn(0.6f, 1.8f)
+          private val barH: Float get() = 64f * u
+          private val cornerSize: Float get() = 100f * u
+          private val padL: Float get() = 24f * u
+          private val cell: Float get() = 140f * u
+          private val iconR: Float get() = 40f * u
+          private val rowH: Float get() = 130f * u
+          private val topStrip: Float get() = 48f * u
+          private val launcherW: Float get() = 2f * padL + 6f * cell
+          private val actionsTop: Float get() = topStrip + 10f * u + 2f * rowH + 8f * u
+          private val actionH: Float get() = 56f * u
+          private val launcherH: Float get() = actionsTop + actionH + 20f * u
+          private val ctrlH: Float get() = 56f * u
+          private val ctrlBtnW: Float get() = 64f * u
+          private val ctrlGap: Float get() = 6f * u
+          private fun ctrlW(p: Panel): Float =
+          20f * u + buttonsOf(p).size * ctrlBtnW + (buttonsOf(p).size - 1) * ctrlGap
+          var separationPx = 10f
+          var cursorX = -1f
+          var cursorY = -1f
+          var pinching = false
+          var pinchRatio = 1f      // 0 = الإصبعان ملتصقان، 1 = بعيدان
+          var pressed: String? = null
+          var hover: Hit? = null
+          val panels = ArrayList<Panel>()
+          var active: Panel? = null
+          var menuX = 0f
+          var menuY = 0f
+          @Volatile
+          var frame: Bitmap? = null
+          @Volatile
+          var headX = 0f
+          @Volatile
+          var headY = 0f
+          var hand: List<Pair<Float, Float>>? = null
+          var envIndex = 0
+          private var fxX = 0f
+          private var fxY = 0f
+          fun cycleEnvironment(): String {
+          envIndex = (envIndex + 1) % Environments.names.size
+          fxX = headX
+          fxY = headY
+          return Environments.names[envIndex]
+          }
+          var gazeListener: ((Hit) -> Unit)? = null
+          private var gazeKey: String? = null
+          private var gazeLocked: String? = null
+          private var gazeStart = 0L
+          private var gazeCooldownUntil = 0L
+          private var gazeProgress = 0f
+          private val reticleOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+          private val reticleDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+          private val reticleArc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          color = Color.WHITE
+          strokeCap = Paint.Cap.ROUND
+          }
+          private var toastText: String? = null
+          private var toastUntil = 0L
+          @Volatile
+          var camFps = 0f
+          @Volatile
+          var stats = ""
+          private var uiFps = 0f
+          private var fpsCount = 0
+          private var fpsT0 = 0L
+          private var fastUntil = 0L
+          fun boostWeb(ms: Long = 600L) {
+          fastUntil = SystemClock.uptimeMillis() + ms
+          }
+          private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+          private var shownX = -1f
+          private var shownY = -1f
+          private val cursorRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          strokeWidth = 4f
+          color = Color.BLACK
+          }
+          private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+          private val barPaint = Paint().apply { color = Color.argb(235, 30, 30, 30) }
+          private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.LTGRAY
+          strokeWidth = 4f
+          }
+          private val handlePaint = Paint().apply { color = Color.CYAN }
+          private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          strokeWidth = 4f
+          color = Color.CYAN
+          }
+          private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 18, 18, 18) }
+          private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+          private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.WHITE
+          textAlign = Paint.Align.CENTER
+          }
+          private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG)
+          private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          color = Color.WHITE
+          strokeCap = Paint.Cap.ROUND
+          }
+          private val iconText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          textAlign = Paint.Align.CENTER
+          isFakeBoldText = true
+          }
+          private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          color = Color.CYAN
+          }
+          private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          color = Color.WHITE
+          strokeCap = Paint.Cap.ROUND
+          }
+          private val path = Path()
+          private val boneOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.BLACK
+          strokeWidth = 9f
+          strokeCap = Paint.Cap.ROUND
+          }
+          private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.WHITE
+          strokeWidth = 5f
+          strokeCap = Paint.Cap.ROUND
+          }
+          private val jointOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+          private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+          private var dragPanel: Panel? = null
+          private var offX = 0f
+          private var offY = 0f
+          private var resizePanel: Panel? = null
+          private var menuDrag = false
+          private var menuOffX = 0f
+          private var menuOffY = 0f
+          init {
+          setWillNotDraw(false)
+          setBackgroundColor(Color.BLACK)
+          }
+          fun showToast(text: String, ms: Long = 2500L) {
+          toastText = text
+          toastUntil = SystemClock.uptimeMillis() + ms
+          }
+          fun arrangeFront() {
+          val eyeW = width / 2f
+          for (i in panels.indices) {
+          val p = panels[i]
+          p.x = (eyeW - p.w) / 2f - headX + i * 40f * u
+          p.y = 12f * u - headY + i * 40f * u
+          }
+          menuX = (eyeW - launcherW) / 2f - headX
+          tuckLauncher()
+          }
+          private fun tuckLauncher() {
+          val eyeH = height.toFloat()
+          if (panels.isEmpty()) {
+          menuY = eyeH - launcherH - 12f * u - headY
+          return
+          }
+          var low = 0f
+          for (p in panels) low = maxOf(low, p.y + barH + p.h + 18f * u + CURVE * (barH + p.h) / 2f + ctrlH + sliderH)
+          menuY = low + 20f * u
+          }
+          fun toggleLauncher() {
+          val eyeW = width / 2f
+          val eyeH = height.toFloat()
+          if (menuY + headY < eyeH * 0.85f) {
+          tuckLauncher()
+          } else {
+          menuX = (eyeW - launcherW) / 2f - headX
+          menuY = eyeH - launcherH - 12f * u - headY
+          }
+          }
+          fun addPanel(web: WebView) {
+          val eyeW = width / 2f
+          val eyeH = height.toFloat()
+          val pw = eyeW * 0.82f
+          val ph = eyeH * 0.72f - barH
+          val n = panels.size
+          val x = (eyeW - pw) / 2f - headX + n * 40f * u
+          val y = 12f * u - headY + n * 40f * u
+          val p = Panel(web, x, y, pw, ph)
+          panels.add(p)
+          addView(web)
+          active = p
+          if (menuY < p.y + barH + p.h + 28f * u + CURVE * (barH + p.h) / 2f + ctrlH + sliderH) tuckLauncher()
+          requestLayout()
+          }
+          fun removePanel(p: Panel) {
+          panels.remove(p)
+          removeView(p.web)
+          p.web.destroy()
+          active = panels.lastOrNull()
+          }
+          fun imgToEye(nx: Float, ny: Float): Pair<Float, Float> {
+          val bw = width / 2f
+          val bh = height.toFloat()
+          val f = frame
+          val fw = (f?.width ?: 4).toFloat()
+          val fh = (f?.height ?: 3).toFloat()
+          val eyeAspect = bw / bh
+          val fa = fw / fh
+          return if (fa > eyeAspect) {
+          val vis = eyeAspect / fa
+          Pair(((nx - (1f - vis) / 2f) / vis) * bw, ny * bh)
+          } else {
+          val vis = fa / eyeAspect
+          Pair(nx * bw, ((ny - (1f - vis) / 2f) / vis) * bh)
+          }
+          }
+          fun addHeadShift(sx: Float, sy: Float, smallW: Float) {
+          val f = frame ?: return
+          val bw = width / 2f
+          val bh = height.toFloat()
+          if (bw <= 0f || bh <= 0f) return
+          val eyeAspect = bw / bh
+          val fa = f.width.toFloat() / f.height
+          val scale = if (fa > eyeAspect) bh / f.height else bw / f.width
+          val k = f.width / smallW
+          headX += sx * k * scale
+          headY += sy * k * scale
+          }
+          var kbOpen = false
+          private set
+          var kbTarget: Panel? = null
+          private set
+          private var kbArabic = true
+          private var kbNumbers = false
+          private var kbShift = false
+          private var kbX = 0f
+          private var kbY = 0f
+          private class KeyBox(val key: String, val label: String, val r: RectF)
+          private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+          private val kbW: Float get() = width / 2f * 0.9f
+          private val keyH: Float get() = 66f * u
+          private val kbPad: Float get() = 10f * u
+          private val kbH: Float get() = 4f * keyH + 2f * kbPad
+          fun openKeyboard(p: Panel) {
+          kbTarget = p
+          active = p
+          kbX = (width / 2f - kbW) / 2f - headX
+          kbY = height - kbH - 30f * u - headY
+          kbOpen = true
+          }
+          fun closeKeyboard() {
+          kbOpen = false
+          }
+          fun changeKeyboard(key: String): Boolean {
+          when (key) {
+          "lang" -> { kbArabic = !kbArabic; kbNumbers = false }
+          "num" -> kbNumbers = !kbNumbers
+          "shift" -> kbShift = !kbShift
+          else -> return false
+          }
+          return true
+          }
+          private fun chars(t: String): List<String> = t.map { (if (kbShift && !kbArabic && !kbNumbers) it.uppercaseChar() else it).toString() }
+          private fun keyBoxes(): List<KeyBox> {
+          val rows: List<List<String>> = when {
+          kbNumbers -> listOf(chars("1234567890"), chars("@#&-_()/:;"), chars(".,?؟!'+=*") + "del")
+          kbArabic -> listOf(chars("ضصثقفغعهخحجد"), chars("شسيبلاتنمكط"), chars("ئءؤرىةوزظذ") + "del")
+          else -> listOf(chars("qwertyuiop"), chars("asdfghjkl"), listOf("shift") + chars("zxcvbnm") + "del")
+          }
+          val last = if (kbArabic && !kbNumbers) listOf("lang", "num", "أ", "إ", "آ", "space", ".", "enter", "close")
+          else listOf("lang", "num", "space", ".", "enter", "close")
+          val out = ArrayList<KeyBox>()
+          val inner = kbW - 2f * kbPad
+          for ((i, row) in (rows + listOf(last)).withIndex()) {
+          val weights = row.map { if (it == "space") 3f else if (it == "lang" || it == "enter") 1.6f else 1f }
+          val unit = inner / weights.sum()
+          var x = kbPad
+          for ((j, k) in row.withIndex()) {
+          val label = when (k) {
+          "del" -> "⌫"
+          "shift" -> "⇧"
+          "lang" -> if (kbArabic) "English" else "عربي"
+          "num" -> if (kbNumbers) "ABC" else "123"
+          "space" -> "مسافة"
+          "enter" -> "⏎"
+          "close" -> "✕"
+          else -> k
+          }
+          val w = unit * weights[j]
+          val top = kbPad + i * keyH
+          out.add(KeyBox(k, label, RectF(x + 3f * u, top + 3f * u, x + w - 3f * u, top + keyH - 3f * u)))
+          x += w
+          }
+          }
+          return out
+          }
+          private fun hovered(id: String) = (hover as? Hit.Btn)?.id == id
+          private fun drawKeyboard(canvas: Canvas, ox: Float, hx: Float, hy: Float) {
+          val x = kbX + hx + ox
+          val y = kbY + hy
+          keyPaint.color = Color.argb(245, 74, 30, 120)
+          canvas.drawRoundRect(RectF(x, y, x + kbW, y + kbH), 24f * u, 24f * u, keyPaint)
+          textPaint.textSize = 30f * u
+          for (k in keyBoxes()) {
+          val r = RectF(k.r)
+          r.offset(x, y)
+          val on = pressed == "k:" + k.key || (k.key == "shift" && kbShift) || (hover as? Hit.Key)?.key == k.key
+          keyPaint.color = if (on) Color.rgb(192, 132, 252) else Color.rgb(126, 58, 190)
+          canvas.drawRoundRect(r, 12f * u, 12f * u, keyPaint)
+          canvas.drawText(k.label, r.centerX(), r.centerY() + 10f * u, textPaint)
+          }
+          }
+          private fun iconCx(i: Int): Float = menuX + padL + cell * ((i % 6) + 0.5f)
+          private fun iconCy(i: Int): Float = menuY + topStrip + 10f * u + rowH * (i / 6) + iconR
+          private fun actionWidth(): Float =
+          (launcherW - 2f * padL - (actions.size - 1) * 10f * u) / actions.size
+          private fun actionCx(i: Int): Float = menuX + padL + actionWidth() * (i + 0.5f) + 10f * u * i
+          private val mesh = FloatArray((SLICES + 1) * 4)
+          private val curvePath = Path()
+          private fun bend(p: Panel, wx: Float): Float {
+          if (p.live) return 1f
+          val d = ((wx - p.x) / p.w * 2f - 1f).coerceIn(-1f, 1f)
+          return 1f + CURVE * d * d
+          }
+          private fun midY(p: Panel): Float = p.y + (barH + p.h) / 2f
+          private fun flatY(p: Panel, wx: Float, wy: Float): Float = midY(p) + (wy - midY(p)) / bend(p, wx)
+          private fun curved(p: Panel, sx: Float, sy: Float, top: Float, bottom: Float): Path {
+          val mid = (barH + p.h) / 2f
+          curvePath.reset()
+          for (i in 0..SLICES) {
+          val x = p.x + p.w * i / SLICES
+          val y = sy + mid + (top - mid) * bend(p, x)
+          if (i == 0) curvePath.moveTo(x + sx, y) else curvePath.lineTo(x + sx, y)
+          }
+          for (i in SLICES downTo 0) {
+          val x = p.x + p.w * i / SLICES
+          curvePath.lineTo(x + sx, sy + mid + (bottom - mid) * bend(p, x))
+          }
+          curvePath.close()
+          return curvePath
+          }
+          private fun drawCurved(canvas: Canvas, p: Panel, b: Bitmap, x: Float, y: Float) {
+          val mid = (barH + p.h) / 2f
+          for (i in 0..SLICES) {
+          val px = x + p.w * i / SLICES
+          val k = bend(p, p.x + p.w * i / SLICES)
+          mesh[i * 2] = px
+          mesh[i * 2 + 1] = y + mid + (barH - mid) * k
+          val j = (SLICES + 1 + i) * 2
+          mesh[j] = px
+          mesh[j + 1] = y + mid + (barH + p.h - mid) * k
+          }
+          canvas.drawBitmapMesh(b, SLICES, 1, mesh, 0, null, 0, bitmapPaint)
+          }
+          private fun ctrlRect(p: Panel): RectF {
+          val left = p.x + (p.w - ctrlW(p)) / 2f
+          val top = p.y + barH + p.h + 10f * u + CURVE * (barH + p.h) / 2f
+          return RectF(left, top, left + ctrlW(p), top + ctrlH)
+          }
+          private fun ctrlBtnCx(p: Panel, i: Int): Float =
+          ctrlRect(p).left + 10f * u + ctrlBtnW * (i + 0.5f) + ctrlGap * i
+          fun hitTest(ex: Float, ey: Float, strict: Boolean = false): Hit? {
+          val wx = ex - headX
+          val wy = ey - headY
+          if (kbOpen && wx >= kbX && wx <= kbX + kbW && wy >= kbY && wy <= kbY + kbH) {
+          val k = keyBoxes().minByOrNull { hypot(it.r.centerX() - (wx - kbX), it.r.centerY() - (wy - kbY)) / 1f }
+          val exact = keyBoxes().firstOrNull { it.r.contains(wx - kbX, wy - kbY) }
+          val chosen = exact ?: k
+          return if (chosen != null) Hit.Key(chosen.key) else null
+          }
+          val m = 12f * u
+          if (wx >= menuX - m && wx <= menuX + launcherW + m &&
+          wy >= menuY - m && wy <= menuY + launcherH + m
+          ) {
+          val ry = wy - menuY
+          if (ry < topStrip) return if (strict) null else Hit.MenuMove
+          if (ry >= actionsTop - 10f * u) {
+          var best = 0
+          var bd = Float.MAX_VALUE
+          for (i in actions.indices) {
+          val d = abs(actionCx(i) - wx)
+          if (d < bd) { bd = d; best = i }
+          }
+          if (strict && abs(actionCx(best) - wx) > actionWidth() / 2f) return null
+          return Hit.Btn(actions[best].id)
+          }
+          var best = 0
+          var bd = Float.MAX_VALUE
+          for (i in apps.indices) {
+          val d = hypot(iconCx(i) - wx, iconCy(i) - wy)
+          if (d < bd) { bd = d; best = i }
+          }
+          if (strict && bd > iconR * 1.4f) return null
+          return Hit.Btn(apps[best].id)
+          }
+          for (k in panels.indices.reversed()) {
+          val p = panels[k]
+          val sr = sliderRect(p)
+          if (wx >= sr.left && wx <= sr.right && wy >= sr.top && wy <= sr.bottom + 10f * u) {
+          return Hit.Slider(p)
+          }
+          val cr = ctrlRect(p)
+          val mm = if (strict) 0f else 10f * u
+          if (wx >= cr.left - mm && wx <= cr.right + mm && wy >= cr.top - mm && wy <= cr.bottom + mm) {
+          var best = 0
+          var bd = Float.MAX_VALUE
+          for (i in buttonsOf(p).indices) {
+          val d = abs(ctrlBtnCx(p, i) - wx)
+          if (d < bd) { bd = d; best = i }
+          }
+          return Hit.PanBtn(p, buttonsOf(p)[best])
+          }
+          val right = p.x + p.w
+          val bottom = p.y + barH + p.h
+          val fy = flatY(p, wx, wy)
+          if (wx < p.x || wx > right || fy < p.y || fy > bottom) continue
+          return when {
+          wx > right - cornerSize && fy > bottom - cornerSize -> Hit.Pan(p, Zone.CORNER)
+          fy < p.y + barH -> Hit.Pan(p, Zone.BAR)
+          else -> Hit.Pan(p, Zone.CONTENT)
+          }
+          }
+          return null
+          }
+          private fun updateGaze(now: Long, ex: Float, ey: Float) {
+          val g = hitTest(ex, ey, true)
+          var key: String? = null
+          if (g is Hit.Btn && g.id != "exit" && g.id != "closescr") key = "b:" + g.id
+          if (g is Hit.Key) key = "k:" + g.key
+          if (g is Hit.PanBtn && g.id != "close") key = "p:" + System.identityHashCode(g.panel) + ":" + g.id
+          if (key != gazeLocked) gazeLocked = null
+          if (key != null && key == gazeLocked) {
+          gazeProgress = 0f
+          return
+          }
+          if (key == null) {
+          gazeKey = null
+          gazeProgress = 0f
+          return
+          }
+          if (now < gazeCooldownUntil) {
+          gazeProgress = 0f
+          return
+          }
+          if (key != gazeKey) {
+          gazeKey = key
+          gazeStart = now
+          }
+          gazeProgress = ((now - gazeStart).toFloat() / GAZE_MS.toFloat()).coerceIn(0f, 1f)
+          if (gazeProgress >= 1f && g != null) {
+          gazeListener?.invoke(g)
+          if (g is Hit.Btn || g is Hit.Key || (g is Hit.PanBtn && (g.id == "kb" || g.id == "full" || g.id == "play"))) gazeLocked = key
+          gazeCooldownUntil = now + 1500L
+          gazeKey = null
+          gazeProgress = 0f
+          }
+          }
+          fun toLocal(p: Panel, ex: Float, ey: Float): Pair<Float, Float> {
+          return Pair(
+          (ex - headX - p.x) * p.cw / p.w,
+          (flatY(p, ex - headX, ey - headY) - (p.y + barH)) * p.ch / p.h
+          )
+          }
+          fun bringToFront(p: Panel) {
+          panels.remove(p)
+          panels.add(p)
+          active = p
+          }
+          fun beginDrag(p: Panel, ex: Float, ey: Float) {
+          dragPanel = p
+          offX = ex - headX - p.x
+          offY = ey - headY - p.y
+          }
+          fun dragTo(ex: Float, ey: Float) {
+          val p = dragPanel ?: return
+          p.x = ex - headX - offX
+          p.y = ey - headY - offY
+          }
+          fun endDrag() { dragPanel = null }
+          fun beginMenuDrag(ex: Float, ey: Float) {
+          menuDrag = true
+          menuOffX = ex - headX - menuX
+          menuOffY = ey - headY - menuY
+          }
+          fun dragMenuTo(ex: Float, ey: Float) {
+          if (!menuDrag) return
+          menuX = ex - headX - menuOffX
+          menuY = ey - headY - menuOffY
+          }
+          fun endMenuDrag() { menuDrag = false }
+          fun beginResize(p: Panel) { resizePanel = p }
+          fun resizeTo(ex: Float, ey: Float) {
+          val p = resizePanel ?: return
+          p.w = (ex - headX - p.x).coerceAtLeast(240f * u)
+          p.h = (ey - headY - p.y - barH).coerceAtLeast(160f * u)
+          }
+          fun endResize() {
+          val p = resizePanel
+          resizePanel = null
+          if (p != null) {
+          p.cw = (p.w * PAGE_SCALE).toInt()
+          p.ch = (p.h * PAGE_SCALE).toInt()
+          requestLayout()   // تحديث حجم صفحة الويب بعد الانتهاء
+          }
+          }
+          fun movePanel(p: Panel, dir: Int) {
+          p.x += dir * 60f * u
+          }
+          private val sliderH: Float get() = 44f * u
+          private val minPanelW: Float get() = width / 2f * 0.35f
+          private val maxPanelW: Float get() = width / 2f * 1.0f
+          private var distPanel: Panel? = null
+          private fun sliderRect(p: Panel): RectF {
+          val cr = ctrlRect(p)
+          return RectF(cr.left, cr.bottom + 8f * u, cr.right, cr.bottom + 8f * u + sliderH)
+          }
+          fun beginDistance(p: Panel, ex: Float) {
+          distPanel = p
+          distanceTo(ex)
+          }
+          fun distanceTo(ex: Float) {
+          val p = distPanel ?: return
+          val r = sliderRect(p)
+          val t = ((ex - headX - r.left - 70f * u) / (r.width() - 140f * u)).coerceIn(0f, 1f)
+          val nw = minPanelW + t * (maxPanelW - minPanelW)
+          val nh = p.h * nw / p.w
+          p.x += (p.w - nw) / 2f
+          p.y += p.h - nh
+          p.w = nw
+          p.h = nh
+          }
+          fun endDistance() { distPanel = null }
+          fun toggleCinema(p: Panel) {
+          val old = p.before
+          if (!p.full) {
+          p.before = floatArrayOf(p.x, p.y, p.w, p.h)
+          p.full = true
+          p.w = width / 2f * 0.98f
+          p.h = height * 0.72f
+          p.x = (width / 2f - p.w) / 2f - headX
+          p.y = 14f * u - headY
+          p.cw = p.w.toInt()
+          p.ch = p.h.toInt()
+          closeKeyboard()
+          bringToFront(p)
+          } else if (old != null) {
+          p.full = false
+          p.x = old[0]
+          p.y = old[1]
+          p.w = old[2]
+          p.h = old[3]
+          p.cw = (p.w * PAGE_SCALE).toInt()
+          p.ch = (p.h * PAGE_SCALE).toInt()
+          }
+          requestLayout()
+          }
+          override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+          val w = MeasureSpec.getSize(widthSpec)
+          val h = MeasureSpec.getSize(heightSpec)
+          for (p in panels) {
+          p.web.measure(
+          MeasureSpec.makeMeasureSpec(p.cw.coerceAtLeast(100), MeasureSpec.EXACTLY),
+          MeasureSpec.makeMeasureSpec(p.ch.coerceAtLeast(100), MeasureSpec.EXACTLY)
+          )
+          }
+          setMeasuredDimension(w, h)
+          }
+          override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+          for (p in panels) {
+          p.web.layout(0, 0, p.cw.coerceAtLeast(100), p.ch.coerceAtLeast(100))
+          }
+          }
+          private fun drawAppIcon(canvas: Canvas, id: String, cx: Float, cy: Float, r: Float) {
+          when (id) {
+          "yt" -> {
+          iconFill.color = Color.rgb(255, 0, 0)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          path.reset()
+          path.moveTo(cx - 0.3f * r, cy - 0.45f * r)
+          path.lineTo(cx - 0.3f * r, cy + 0.45f * r)
+          path.lineTo(cx + 0.5f * r, cy)
+          path.close()
+          iconFill.color = Color.WHITE
+          canvas.drawPath(path, iconFill)
+          }
+          "tt" -> {
+          iconFill.color = Color.rgb(20, 20, 20)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.8f
+          canvas.drawText("TT", cx, cy + r * 0.28f, iconText)
+          }
+          "ig" -> {
+          iconFill.color = Color.rgb(193, 53, 132)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconStroke.strokeWidth = r * 0.12f
+          canvas.drawRoundRect(
+          RectF(cx - 0.5f * r, cy - 0.5f * r, cx + 0.5f * r, cy + 0.5f * r),
+          r * 0.28f, r * 0.28f, iconStroke
+          )
+          canvas.drawCircle(cx, cy, r * 0.22f, iconStroke)
+          iconFill.color = Color.WHITE
+          canvas.drawCircle(cx + 0.3f * r, cy - 0.3f * r, r * 0.06f, iconFill)
+          }
+          "rb" -> {
+          iconFill.color = Color.rgb(45, 45, 48)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.75f
+          canvas.drawText("RB", cx, cy + r * 0.27f, iconText)
+          }
+          "cg" -> {
+          iconFill.color = Color.rgb(108, 52, 224)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.75f
+          canvas.drawText("CG", cx, cy + r * 0.27f, iconText)
+          }
+          "bx" -> {
+          iconFill.color = Color.rgb(46, 125, 50)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.75f
+          canvas.drawText("BX", cx, cy + r * 0.27f, iconText)
+          }
+          "wa" -> {
+          iconFill.color = Color.rgb(37, 211, 102)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.75f
+          canvas.drawText("WA", cx, cy + r * 0.27f, iconText)
+          }
+          "gpt" -> {
+          iconFill.color = Color.rgb(16, 163, 127)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.WHITE
+          iconText.textSize = r * 0.62f
+          canvas.drawText("GPT", cx, cy + r * 0.22f, iconText)
+          }
+          "gem" -> {
+          iconFill.color = Color.rgb(66, 133, 244)
+          canvas.drawCircle(cx, cy, r, iconFill)
+          val a = 0.62f * r
+          path.reset()
+          path.moveTo(cx, cy - a)
+          path.quadTo(cx, cy, cx + a, cy)
+          path.quadTo(cx, cy, cx, cy + a)
+          path.quadTo(cx, cy, cx - a, cy)
+          path.quadTo(cx, cy, cx, cy - a)
+          path.close()
+          iconFill.color = Color.WHITE
+          canvas.drawPath(path, iconFill)
+          }
+          "google" -> {
+          iconFill.color = Color.WHITE
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.rgb(66, 133, 244)
+          iconText.textSize = r * 1.1f
+          canvas.drawText("G", cx, cy + r * 0.38f, iconText)
+          }
+          else -> {
+          iconFill.color = Color.WHITE
+          canvas.drawCircle(cx, cy, r, iconFill)
+          iconText.color = Color.BLACK
+          iconText.textSize = r * 1.0f
+          canvas.drawText("W", cx, cy + r * 0.35f, iconText)
+          }
+          }
+          }
+          private fun drawGlyph(canvas: Canvas, id: String, cx: Float, cy: Float, s: Float) {
+          glyphPaint.strokeWidth = s * 0.28f
+          when (id) {
+          "back" -> {
+          canvas.drawLine(cx + 0.4f * s, cy - s, cx - 0.5f * s, cy, glyphPaint)
+          canvas.drawLine(cx - 0.5f * s, cy, cx + 0.4f * s, cy + s, glyphPaint)
+          }
+          "fwd" -> {
+          canvas.drawLine(cx - 0.4f * s, cy - s, cx + 0.5f * s, cy, glyphPaint)
+          canvas.drawLine(cx + 0.5f * s, cy, cx - 0.4f * s, cy + s, glyphPaint)
+          }
+          "up" -> {
+          canvas.drawLine(cx - s, cy + 0.4f * s, cx, cy - 0.5f * s, glyphPaint)
+          canvas.drawLine(cx, cy - 0.5f * s, cx + s, cy + 0.4f * s, glyphPaint)
+          }
+          "down" -> {
+          canvas.drawLine(cx - s, cy - 0.4f * s, cx, cy + 0.5f * s, glyphPaint)
+          canvas.drawLine(cx, cy + 0.5f * s, cx + s, cy - 0.4f * s, glyphPaint)
+          }
+          "left", "right" -> {
+          val d = if (id == "left") -1f else 1f
+          canvas.drawLine(cx - s, cy, cx + s, cy, glyphPaint)
+          canvas.drawLine(cx + d * s, cy, cx + d * 0.2f * s, cy - 0.7f * s, glyphPaint)
+          canvas.drawLine(cx + d * s, cy, cx + d * 0.2f * s, cy + 0.7f * s, glyphPaint)
+          }
+          "kb" -> {
+          canvas.drawRoundRect(RectF(cx - s, cy - 0.7f * s, cx + s, cy + 0.7f * s), 0.2f * s, 0.2f * s, glyphPaint)
+          for (i in -1..1) canvas.drawPoint(cx + i * 0.5f * s, cy - 0.2f * s, glyphPaint)
+          canvas.drawLine(cx - 0.5f * s, cy + 0.3f * s, cx + 0.5f * s, cy + 0.3f * s, glyphPaint)
+          }
+          "full" -> {
+          canvas.drawPath(Path().apply {
+          for (dx in listOf(-1f, 1f)) for (dy in listOf(-1f, 1f)) {
+          moveTo(cx + dx * s, cy + dy * 0.35f * s)
+          lineTo(cx + dx * s, cy + dy * 0.85f * s)
+          lineTo(cx + dx * 0.45f * s, cy + dy * 0.85f * s)
+          }
+          }, glyphPaint)
+          }
+          "play" -> {
+          canvas.drawLine(cx - 0.8f * s, cy - 0.8f * s, cx - 0.8f * s, cy + 0.8f * s, glyphPaint)
+          canvas.drawLine(cx - 0.8f * s, cy - 0.8f * s, cx + 0.1f * s, cy, glyphPaint)
+          canvas.drawLine(cx + 0.1f * s, cy, cx - 0.8f * s, cy + 0.8f * s, glyphPaint)
+          canvas.drawLine(cx + 0.5f * s, cy - 0.8f * s, cx + 0.5f * s, cy + 0.8f * s, glyphPaint)
+          canvas.drawLine(cx + 1.0f * s, cy - 0.8f * s, cx + 1.0f * s, cy + 0.8f * s, glyphPaint)
+          }
+          "rew", "ff" -> {
+          val d = if (id == "ff") 1f else -1f
+          for (o in listOf(-0.5f, 0.4f)) {
+          canvas.drawLine(cx + (o - 0.35f * d) * s, cy - 0.7f * s, cx + (o + 0.35f * d) * s, cy, glyphPaint)
+          canvas.drawLine(cx + (o + 0.35f * d) * s, cy, cx + (o - 0.35f * d) * s, cy + 0.7f * s, glyphPaint)
+          }
+          }
+          "mic" -> {
+          canvas.drawRoundRect(
+          RectF(cx - 0.4f * s, cy - 1.0f * s, cx + 0.4f * s, cy + 0.3f * s),
+          0.4f * s, 0.4f * s, glyphPaint
+          )
+          canvas.drawArc(
+          RectF(cx - 0.8f * s, cy - 0.5f * s, cx + 0.8f * s, cy + 0.9f * s),
+          0f, 180f, false, glyphPaint
+          )
+          canvas.drawLine(cx, cy + 0.9f * s, cx, cy + 1.2f * s, glyphPaint)
+          }
+          else -> {
+          canvas.drawLine(cx - 0.8f * s, cy - 0.8f * s, cx + 0.8f * s, cy + 0.8f * s, glyphPaint)
+          canvas.drawLine(cx + 0.8f * s, cy - 0.8f * s, cx - 0.8f * s, cy + 0.8f * s, glyphPaint)
+          }
+          }
+          }
+          override fun dispatchDraw(canvas: Canvas) {
+          val bw = width / 2f
+          val bh = height.toFloat()
+          if (bw <= 0f || bh <= 0f) return
+          val uu = u
+          val now = SystemClock.uptimeMillis()
+          val interval = if (now < fastUntil) 66L else 250L
+          for (p in panels) {
+          val host = android.net.Uri.parse(p.web.url ?: "").host ?: ""
+          p.live = p.full || LIVE_SITES.any { host.contains(it) }
+          val w = p.w.toInt().coerceAtLeast(100)
+          val h = p.h.toInt().coerceAtLeast(100)
+          var b = p.bmp
+          var fresh = false
+          if (b == null || b.width != w || b.height != h) {
+          b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+          p.bmp = b
+          p.cv = Canvas(b)
+          fresh = true
+          }
+          val sx = p.x + headX
+          val sy = p.y + headY
+          val visible = sx + p.w > -50f && sx < bw + 50f && sy + barH + p.h > 0f && sy < bh
+          if (fresh || (!p.live && visible && now - p.lastDraw >= interval)) {
+          b.eraseColor(Color.WHITE)
+          val c = p.cv!!
+          c.save()
+          c.scale(w.toFloat() / p.web.width.coerceAtLeast(1), h.toFloat() / p.web.height.coerceAtLeast(1))
+          c.translate(-p.web.scrollX.toFloat(), -p.web.scrollY.toFloat())
+          p.web.draw(c)
+          c.restore()
+          p.lastDraw = now
+          }
+          }
+          fpsCount++
+          if (now - fpsT0 >= 1000L) {
+          uiFps = fpsCount * 1000f / (now - fpsT0)
+          fpsCount = 0
+          fpsT0 = now
+          }
+          updateGaze(now, bw / 2f, bh / 2f)
+          val f = frame
+          val handPts = hand?.map { imgToEye(it.first, it.second) }
+          val hx = headX
+          val hy = headY
+          val bar = barH
+          if (cursorX < 0f || shownX < 0f) {
+          shownX = cursorX
+          shownY = cursorY
+          } else {
+          shownX += (cursorX - shownX) * 0.6f
+          shownY += (cursorY - shownY) * 0.6f
+          }
+          for (eye in 0..1) {
+          val ox = eye * bw
+          val shift = if (eye == 0) -separationPx else separationPx
+          canvas.save()
+          canvas.clipRect(ox, 0f, ox + bw, bh)
+          if (envIndex != Environments.FOREST && envIndex != Environments.NIGHT && f != null) {
+          val eyeAspect = bw / bh
+          val fa = f.width.toFloat() / f.height
+          val src = if (fa > eyeAspect) {
+          val sw = f.height * eyeAspect
+          val l = (f.width - sw) / 2f
+          Rect(l.toInt(), 0, (l + sw).toInt(), f.height)
+          } else {
+          val sh = f.width / eyeAspect
+          val t = (f.height - sh) / 2f
+          Rect(0, t.toInt(), f.width, (t + sh).toInt())
+          }
+          canvas.drawBitmap(f, src, RectF(ox, 0f, ox + bw, bh), bitmapPaint)
+          } else {
+          canvas.drawColor(Color.BLACK)
+          }
+          if (envIndex != 0) {
+          Environments.draw(canvas, envIndex, ox, bw, bh, hx - fxX, hy - fxY, (now % 600000L) / 1000f)
+          }
+          for (p in panels) {
+          val b = p.bmp ?: continue
+          val x = p.x + hx + ox + shift
+          val y = p.y + hy
+          canvas.drawPath(curved(p, hx + ox + shift, y, 0f, bar), barPaint)
+          val gx = x + p.w / 2f
+          val gy = y + bar / 2f
+          gripPaint.strokeWidth = 4f * uu
+          canvas.drawLine(gx - 40f * uu, gy - 8f * uu, gx + 40f * uu, gy - 8f * uu, gripPaint)
+          canvas.drawLine(gx - 40f * uu, gy + 8f * uu, gx + 40f * uu, gy + 8f * uu, gripPaint)
+          val content = RectF(x, y + bar, x + p.w, y + bar + p.h)
+          if (p.live) {
+          canvas.save()
+          canvas.clipRect(content)
+          canvas.translate(content.left, content.top)
+          canvas.scale(p.w / p.web.width.coerceAtLeast(1), p.h / p.web.height.coerceAtLeast(1))
+          drawChild(canvas, p.web, drawingTime)
+          canvas.restore()
+          } else {
+          drawCurved(canvas, p, b, x, y)
+          }
+          if (p === active) {
+          borderPaint.strokeWidth = 4f * uu
+          canvas.drawPath(curved(p, hx + ox + shift, y, 0f, bar + p.h), borderPaint)
+          }
+          val corner = if (p.live) 0f else (bar + p.h) / 2f * CURVE
+          canvas.drawRect(
+          content.right - 44f * uu, content.bottom + corner - 44f * uu,
+          content.right, content.bottom + corner, handlePaint
+          )
+          val cr = ctrlRect(p)
+          cr.offset(hx + ox + shift, hy)
+          canvas.drawRoundRect(cr, 28f * uu, 28f * uu, bgPaint)
+          for (i in buttonsOf(p).indices) {
+          val bx = cr.left + 10f * uu + ctrlBtnW * (i + 0.5f) + ctrlGap * i
+          val h = hover as? Hit.PanBtn
+          if (h != null && h.panel === p && h.id == buttonsOf(p)[i]) {
+          pillPaint.color = Color.argb(150, 255, 255, 255)
+          canvas.drawCircle(bx, cr.centerY(), 27f * uu, pillPaint)
+          }
+          drawGlyph(canvas, buttonsOf(p)[i], bx, cr.centerY(), 14f * uu)
+          }
+          val sr = sliderRect(p)
+          sr.offset(hx + ox + shift, hy)
+          canvas.drawRoundRect(sr, 22f * uu, 22f * uu, bgPaint)
+          textPaint.textSize = 18f * uu
+          canvas.drawText("أبعد", sr.left + 35f * uu, sr.centerY() + 6f * uu, textPaint)
+          canvas.drawText("أقرب", sr.right - 35f * uu, sr.centerY() + 6f * uu, textPaint)
+          val from = sr.left + 70f * uu
+          val to = sr.right - 70f * uu
+          gripPaint.strokeWidth = 6f * uu
+          canvas.drawLine(from, sr.centerY(), to, sr.centerY(), gripPaint)
+          val t = ((p.w - minPanelW) / (maxPanelW - minPanelW)).coerceIn(0f, 1f)
+          canvas.drawCircle(from + t * (to - from), sr.centerY(), 16f * uu, handlePaint)
+          }
+          val mx = menuX + hx + ox + shift
+          val my = menuY + hy
+          canvas.drawRoundRect(RectF(mx, my, mx + launcherW, my + launcherH), 36f * uu, 36f * uu, bgPaint)
+          pillPaint.color = Color.argb(230, 255, 255, 255)
+          canvas.drawRoundRect(
+          RectF(mx + launcherW / 2f - 60f * uu, my + 16f * uu, mx + launcherW / 2f + 60f * uu, my + 26f * uu),
+          5f * uu, 5f * uu, pillPaint
+          )
+          textPaint.textSize = 20f * uu
+          for (i in apps.indices) {
+          val cx = iconCx(i) + hx + ox + shift
+          val cy = iconCy(i) + hy
+          drawAppIcon(canvas, apps[i].id, cx, cy, if (hovered(apps[i].id)) iconR * 1.22f else iconR)
+          if (apps[i].id == pressed) {
+          ringPaint.strokeWidth = 5f * uu
+          canvas.drawCircle(cx, cy, iconR + 6f * uu, ringPaint)
+          }
+          canvas.drawText(apps[i].label, cx, cy + iconR + 24f * uu, textPaint)
+          }
+          val aw = actionWidth()
+          textPaint.textSize = 19f * uu
+          for (i in actions.indices) {
+          val left = menuX + padL + (aw + 10f * uu) * i + hx + ox + shift
+          val r = RectF(left, my + actionsTop, left + aw, my + actionsTop + actionH)
+          pillPaint.color = if (actions[i].id == pressed) Color.argb(255, 0, 160, 200)
+          else if (hovered(actions[i].id)) Color.argb(255, 120, 120, 120)
+          else Color.argb(235, 55, 55, 55)
+          canvas.drawRoundRect(r, 24f * uu, 24f * uu, pillPaint)
+          canvas.drawText(actions[i].label, r.centerX(), r.centerY() + 8f * uu, textPaint)
+          }
+          if (kbOpen) drawKeyboard(canvas, ox + shift, hx, hy)
+          val t = toastText
+          if (t != null && SystemClock.uptimeMillis() < toastUntil) {
+          textPaint.textSize = 30f * uu
+          val tw = textPaint.measureText(t) + 60f * uu
+          val tr = RectF(ox + bw / 2f - tw / 2f, 24f * uu, ox + bw / 2f + tw / 2f, 24f * uu + 60f * uu)
+          canvas.drawRoundRect(tr, 30f * uu, 30f * uu, bgPaint)
+          canvas.drawText(t, tr.centerX(), tr.centerY() + 10f * uu, textPaint)
+          }
+          textPaint.textSize = 16f * uu
+          canvas.drawText("cam " + camFps.toInt() + " | ui " + uiFps.toInt() + " | " + stats, ox + bw / 2f, bh - 8f * uu, textPaint)
+          if (handPts != null && handPts.size == 21) {
+          for (bone in BONES) {
+          val a = handPts[bone[0]]
+          val c = handPts[bone[1]]
+          canvas.drawLine(ox + a.first, a.second, ox + c.first, c.second, boneOutline)
+          }
+          for (bone in BONES) {
+          val a = handPts[bone[0]]
+          val c = handPts[bone[1]]
+          canvas.drawLine(ox + a.first, a.second, ox + c.first, c.second, bonePaint)
+          }
+          for (pt in handPts) {
+          canvas.drawCircle(ox + pt.first, pt.second, 11f, jointOutline)
+          canvas.drawCircle(ox + pt.first, pt.second, 8f, jointPaint)
+          }
+          }
+          val rx = ox + bw / 2f
+          val rcy = bh / 2f
+          canvas.drawCircle(rx, rcy, 10f * uu, reticleOutline)
+          canvas.drawCircle(rx, rcy, 7f * uu, reticleDot)
+          if (gazeProgress > 0f) {
+          reticleArc.strokeWidth = 5f * uu
+          canvas.drawArc(
+          RectF(rx - 24f * uu, rcy - 24f * uu, rx + 24f * uu, rcy + 24f * uu),
+          -90f, 360f * gazeProgress, false, reticleArc
+          )
+          }
+          if (cursorX >= 0f) {
+          val radius = 10f + 18f * pinchRatio.coerceIn(0f, 1f)
+          cursorPaint.color = if (pinching) Color.RED else Color.CYAN
+          canvas.drawCircle(ox + shownX, shownY, radius, cursorPaint)
+          canvas.drawCircle(ox + shownX, shownY, radius, cursorRing)
+          }
+          canvas.restore()
+          }
+          postInvalidateOnAnimation()
+          }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/HeadTracker.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+          import android.graphics.Bitmap
+          import android.graphics.RectF
+          import kotlin.math.abs
+          /**
+          * يقدّر حركة الرأس من حركة المشهد بين إطارين متتاليين من الكاميرا،
+          * وهو بديل الجيروسكوب. يتجاهل منطقة اليد حتى لا تُحسب حركتها كحركة رأس.
+          */
+          class HeadTracker {
+          companion object {
+          const val W = 160
+          const val H = 120
+          private const val R = 6
+          }
+          private var prev: IntArray? = null
+          private val pixels = IntArray(W * H)
+          fun update(frame: Bitmap, mask: RectF?): Pair<Float, Float>? {
+          val small = Bitmap.createScaledBitmap(frame, W, H, true)
+          small.getPixels(pixels, 0, W, 0, 0, W, H)
+          if (small !== frame) small.recycle()
+          val g = IntArray(W * H) { i ->
+          val c = pixels[i]
+          (((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8
+          }
+          val p = prev
+          prev = g
+          if (p == null) return null
+          return estimate(g, p, mask)
+          }
+          private fun sad(cur: IntArray, prev: IntArray, sx: Int, sy: Int, mask: RectF?): Float {
+          var s = 0L
+          var n = 0
+          var y = R
+          while (y < H - R) {
+          var x = R
+          while (x < W - R) {
+          if (mask == null || !mask.contains(x.toFloat(), y.toFloat())) {
+          s += abs(cur[y * W + x] - prev[(y - sy) * W + (x - sx)])
+          n++
+          }
+          x += 2
+          }
+          y += 2
+          }
+          return if (n > 50) s.toFloat() / n else -1f
+          }
+          private fun parabola(cm: Float, c0: Float, cp: Float): Float {
+          val den = cm - 2f * c0 + cp
+          return if (den > 1e-6f) (0.5f * (cm - cp) / den).coerceIn(-0.5f, 0.5f) else 0f
+          }
+          private fun estimate(cur: IntArray, prev: IntArray, mask: RectF?): Pair<Float, Float>? {
+          val size = 2 * R + 1
+          val cost = Array(size) { FloatArray(size) { Float.MAX_VALUE } }
+          val c00 = sad(cur, prev, 0, 0, mask)
+          if (c00 < 0f) return null
+          cost[R][R] = c00
+          var best = c00
+          var bx = 0
+          var by = 0
+          for (sy in -R + 1..R - 1) {
+          for (sx in -R + 1..R - 1) {
+          if (sx == 0 && sy == 0) continue
+          val c = sad(cur, prev, sx, sy, mask)
+          cost[sy + R][sx + R] = c
+          if (c >= 0f && c < best) { best = c; bx = sx; by = sy }
+          }
+          }
+          if ((bx != 0 || by != 0) && best > 0.92f * c00) return Pair(0f, 0f)
+          if (best > 40f) return Pair(0f, 0f)
+          var fx = 0f
+          var fy = 0f
+          if (bx - 1 >= -R + 1 && bx + 1 <= R - 1) {
+          val l = cost[by + R][bx - 1 + R]
+          val r = cost[by + R][bx + 1 + R]
+          if (l != Float.MAX_VALUE && r != Float.MAX_VALUE && l >= 0f && r >= 0f) fx = parabola(l, best, r)
+          }
+          if (by - 1 >= -R + 1 && by + 1 <= R - 1) {
+          val u = cost[by - 1 + R][bx + R]
+          val d = cost[by + 1 + R][bx + R]
+          if (u != Float.MAX_VALUE && d != Float.MAX_VALUE && u >= 0f && d >= 0f) fy = parabola(u, best, d)
+          }
+          return Pair(bx + fx, by + fy)
+          }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vrbrowser/Environments.kt << 'EOF_FILE'
+          package com.example.vrbrowser
+          import android.graphics.*
+          import kotlin.math.abs
+          import kotlin.math.sin
+          import kotlin.random.Random
+          /** بيئات متحركة تُرسم في كل إطار: غابة (مع نار مخيم) ونار فوق الكاميرا الحقيقية */
+          object Environments {
+          val names = listOf("الكاميرا", "غابة", "نار", "ظلام وقمر")
+          const val FOREST = 1
+          const val NIGHT = 3
+          private class Item(val x: Float, val y: Float, val s: Float, val phase: Float)
+          private fun items(seed: Int, n: Int): List<Item> {
+          val r = Random(seed)
+          return List(n) { Item((it + r.nextFloat() * 0.8f) / n, r.nextFloat(), 0.7f + 0.6f * r.nextFloat(), r.nextFloat() * 6.28f) }
+          }
+          private val layers = listOf(items(1, 26), items(2, 18), items(3, 10))
+          private val flies = items(4, 45)
+          private val leaves = items(5, 28)
+          private val flames = items(6, 70)
+          private val sparks = items(7, 30)
+          private val stars = items(8, 220)
+          private val clouds = items(9, 7)
+          private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+          private var sky: Shader? = null
+          private var skyH = 0f
+          private val tree = Path().apply {
+          for (i in 0 until 4) {
+          val base = -0.18f - i * 0.18f
+          val half = 0.26f - i * 0.045f
+          moveTo(-half, base)
+          lineTo(0f, base - 0.30f)
+          lineTo(half, base)
+          close()
+          }
+          addRect(-0.035f, -0.2f, 0.035f, 0f, Path.Direction.CW)
+          }
+          private val soft: Bitmap by lazy {
+          val b = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+          val p = Paint()
+          p.shader = RadialGradient(32f, 32f, 32f, Color.WHITE, 0x00FFFFFF, Shader.TileMode.CLAMP)
+          Canvas(b).drawCircle(32f, 32f, 32f, p)
+          b
+          }
+          private val glowPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD) }
+          private val filters = HashMap<Int, PorterDuffColorFilter>()
+          private val dst = RectF()
+          private fun glow(c: Canvas, x: Float, y: Float, rx: Float, ry: Float, color: Int, alpha: Float) {
+          glowPaint.colorFilter = filters.getOrPut(color) { PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN) }
+          glowPaint.alpha = (alpha.coerceIn(0f, 1f) * 255).toInt()
+          dst.set(x - rx, y - ry, x + rx, y + ry)
+          c.drawBitmap(soft, null, dst, glowPaint)
+          }
+          private fun wrap(v: Float, w: Float): Float = ((v % w) + w) % w
+          fun draw(c: Canvas, kind: Int, ox: Float, bw: Float, bh: Float, dx: Float, dy: Float, t: Float) {
+          val world = bw * 3f   // عرض العالم: يتكرر عند الالتفاف
+          if (kind == NIGHT) {
+          drawNight(c, ox, bw, bh, dx, dy.coerceIn(-bh * 0.25f, bh * 0.25f), t, world)
+          return
+          }
+          var fireX = bw / 2f + dx
+          val fireY = bh * 0.90f + dy
+          if (kind == FOREST) {
+          drawForest(c, ox, bw, bh, dx, dy.coerceIn(-bh * 0.25f, bh * 0.25f), t, world)
+          fireX = wrap(fireX + bw, world) - bw
+          }
+          drawFire(c, ox + fireX, fireY, bh * 0.16f, t)
+          }
+          private fun drawForest(c: Canvas, ox: Float, bw: Float, bh: Float, dx: Float, dy: Float, t: Float, world: Float) {
+          if (sky == null || skyH != bh) {
+          skyH = bh
+          sky = LinearGradient(0f, 0f, 0f, bh,
+          intArrayOf(0xFF061226.toInt(), 0xFF1B4A55.toInt(), 0xFF2F6B4F.toInt(), 0xFF0B1A0E.toInt()),
+          floatArrayOf(0f, 0.45f, 0.65f, 1f), Shader.TileMode.CLAMP)
+          }
+          paint.shader = sky
+          c.drawRect(ox, 0f, ox + bw, bh, paint)
+          paint.shader = null
+          val colors = intArrayOf(0xFF16403A.toInt(), 0xFF0E2C24.toInt(), 0xFF061710.toInt())
+          for (k in 0..2) {
+          val ground = bh * (0.66f + 0.12f * k) + dy
+          val height = bh * (0.34f + 0.20f * k)
+          paint.color = colors[k]
+          for (it in layers[k]) {
+          val x = wrap(it.x * world + dx, world) - bw
+          if (x < -height || x > bw + height) continue
+          c.save()
+          c.translate(ox + x, ground + it.y * bh * 0.04f)
+          c.skew(0.035f * sin(t * 1.3f + it.phase), 0f)   // تمايل مع الريح
+          c.scale(height * it.s, height * it.s)
+          c.drawPath(tree, paint)
+          c.restore()
+          }
+          c.drawRect(ox, ground + bh * 0.02f, ox + bw, bh + bh * 0.3f, paint)
+          }
+          paint.color = 0xFFC9832E.toInt()
+          for (it in leaves) {
+          val y = wrap(it.y * bh + t * bh * 0.07f * it.s, bh)
+          val x = wrap(it.x * world + dx + sin(t + it.phase) * 40f, world) - bw
+          if (x < 0f || x > bw) continue
+          c.save()
+          c.translate(ox + x, y)
+          c.rotate((t * 90f * it.s + it.phase * 57f) % 360f)
+          c.drawOval(-bh * 0.012f, -bh * 0.006f, bh * 0.012f, bh * 0.006f, paint)
+          c.restore()
+          }
+          for (it in flies) {
+          val x = wrap(it.x * world + dx + sin(t * 0.6f + it.phase) * 60f, world) - bw
+          val y = bh * (0.4f + 0.45f * it.y) + dy + sin(t * 0.9f + it.phase * 2f) * 30f
+          val a = 0.35f + 0.65f * abs(sin(t * 1.7f + it.phase))
+          glow(c, ox + x, y, bh * 0.014f, bh * 0.014f, 0xFFD8FF6A.toInt(), a)
+          }
+          }
+          private fun drawNight(c: Canvas, ox: Float, bw: Float, bh: Float, dx: Float, dy: Float, t: Float, world: Float) {
+          c.drawColor(0xFF01030A.toInt())
+          paint.color = Color.WHITE
+          for (it in stars) {
+          val x = wrap(it.x * world + dx, world) - bw
+          if (x < 0f || x > bw) continue
+          paint.alpha = (80 + 160 * abs(sin(t * it.s + it.phase))).toInt()
+          c.drawCircle(ox + x, it.y * bh * 0.85f + dy, bh * 0.0022f * it.s, paint)
+          }
+          paint.alpha = 255
+          val mx = ox + wrap(bw * 0.7f + dx + bw, world) - bw
+          val my = bh * 0.18f + dy
+          val r = bh * 0.085f
+          glow(c, mx, my, r * 4f, r * 4f, 0xFF8FB0FF.toInt(), 0.45f)
+          paint.color = 0xFFF1F3FA.toInt()
+          c.drawCircle(mx, my, r, paint)
+          paint.color = 0xFFCDD2E0.toInt()
+          c.drawCircle(mx - r * 0.35f, my - r * 0.2f, r * 0.22f, paint)
+          c.drawCircle(mx + r * 0.3f, my + r * 0.3f, r * 0.16f, paint)
+          c.drawCircle(mx + r * 0.15f, my - r * 0.45f, r * 0.1f, paint)
+          paint.color = 0x22303C5A
+          for (it in clouds) {
+          val x = wrap(it.x * world + dx + t * bw * 0.012f * it.s, world) - bw
+          val y = bh * (0.08f + 0.3f * it.y) + dy
+          val w = bh * 0.55f * it.s
+          c.drawOval(ox + x, y, ox + x + w, y + bh * 0.06f, paint)
+          c.drawOval(ox + x + w * 0.2f, y - bh * 0.02f, ox + x + w * 0.75f, y + bh * 0.05f, paint)
+          }
+          paint.color = 0xFF000000.toInt()
+          val ground = bh * 0.86f + dy
+          for (it in layers[0]) {
+          val x = wrap(it.x * world + dx, world) - bw
+          c.save()
+          c.translate(ox + x, ground)
+          c.scale(bh * 0.2f * it.s, bh * 0.2f * it.s)
+          c.drawPath(tree, paint)
+          c.restore()
+          }
+          c.drawRect(ox, ground - 1f, ox + bw, bh + bh * 0.3f, paint)
+          }
+          private fun drawFire(c: Canvas, x: Float, y: Float, s: Float, t: Float) {
+          val flick = 0.85f + 0.1f * sin(t * 11f) + 0.05f * sin(t * 23f)
+          glow(c, x, y - s * 0.4f, s * 2.6f * flick, s * 2.0f * flick, 0xFFFF7A18.toInt(), 0.35f)
+          paint.color = 0xFF4A2A14.toInt()
+          for (angle in floatArrayOf(-18f, 18f)) {
+          c.save()
+          c.rotate(angle, x, y)
+          c.drawRoundRect(x - s * 0.8f, y - s * 0.09f, x + s * 0.8f, y + s * 0.09f, s * 0.09f, s * 0.09f, paint)
+          c.restore()
+          }
+          for (it in flames) {
+          val life = wrap(t * (0.9f + 0.6f * it.y) + it.x, 1f)
+          val fx = x + (it.x - 0.5f) * s * 1.1f * (1f - life) + sin(t * 6f + it.phase) * s * 0.12f * life
+          val fy = y - life * s * 1.7f * it.s
+          val r = s * 0.28f * (1f - life * 0.75f)
+          val color = if (life < 0.25f) 0xFFFFD45A.toInt() else if (life < 0.6f) 0xFFFF8A1E.toInt() else 0xFFD9300F.toInt()
+          glow(c, fx, fy, r, r * 1.6f, color, 0.85f * (1f - life))
+          }
+          for (it in sparks) {
+          val life = wrap(t * (0.35f + 0.4f * it.y) + it.x, 1f)
+          val fx = x + (it.x - 0.5f) * s + sin(t * 3f + it.phase) * s * 0.5f * life
+          glow(c, fx, y - life * s * 3.2f, s * 0.035f, s * 0.035f, 0xFFFFC04D.toInt(), 1f - life)
+          }
+          }
+          }
+          EOF_FILE
+          curl -L -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          ls -la app/src/main/assets
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRBrowser-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
