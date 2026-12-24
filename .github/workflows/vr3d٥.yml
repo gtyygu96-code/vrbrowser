@@ -1,0 +1,423 @@
+name: VR 3D
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/example/vr3d
+          cat > settings.gradle.kts << 'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "VR3D"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties << 'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          cat > app/build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.vr3d"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.vr3d"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.mediapipe:tasks-vision:0.10.14")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <application android:label="VR 3D" android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/vr3d/MainActivity.kt << 'EOF_FILE'
+          package com.example.vr3d
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.opengl.GLSurfaceView
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.util.Size
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.core.Delegate
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.concurrent.Executors
+
+          class MainActivity : AppCompatActivity() {
+              private val camera = Executors.newSingleThreadExecutor()
+              private val detector = Executors.newSingleThreadExecutor()
+              private val renderer = Scene()
+              private lateinit var view: GLSurfaceView
+              private lateinit var info: TextView
+              @Volatile private var busy = false
+              private var landmarker: HandLandmarker? = null
+              private var gpu = true
+              private var camCount = 0
+              private var camStart = 0L
+              @Volatile private var camFps = 0
+              @Volatile private var detMs = 0L
+
+              private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                  if (it) startCamera()
+              }
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.systemBars())
+                  view = GLSurfaceView(this)
+                  view.setEGLContextClientVersion(2)
+                  view.setRenderer(renderer)
+                  info = TextView(this)
+                  info.setTextColor(Color.WHITE)
+                  info.setShadowLayer(4f, 0f, 0f, Color.BLACK)
+                  val root = FrameLayout(this)
+                  root.addView(view)
+                  root.addView(info, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+                  setContentView(root)
+                  info.post(object : Runnable {
+                      override fun run() {
+                          info.text = "cam $camFps | ui ${renderer.fps} | det ${detMs}ms " + if (gpu) "GPU" else "CPU"
+                          info.postDelayed(this, 500L)
+                      }
+                  })
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                      startCamera() else permission.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val analysis = ImageAnalysis.Builder()
+                          .setTargetResolution(Size(960, 720))
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                      analysis.setAnalyzer(camera) { analyze(it) }
+                      provider.unbindAll()
+                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun analyze(proxy: ImageProxy) {
+                  try {
+                      val raw = proxy.toBitmap()
+                      val m = Matrix()
+                      m.postRotate(proxy.imageInfo.rotationDegrees.toFloat())
+                      val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, false)
+                      renderer.frame = upright
+                      camCount++
+                      val now = SystemClock.uptimeMillis()
+                      if (now - camStart >= 1000L) {
+                          camFps = (camCount * 1000L / (now - camStart)).toInt()
+                          camCount = 0
+                          camStart = now
+                      }
+                      if (!busy) {
+                          busy = true
+                          detector.execute { detect(upright) }
+                      }
+                  } finally {
+                      proxy.close()
+                  }
+              }
+
+              private fun create(): HandLandmarker {
+                  val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
+                      .setDelegate(if (gpu) Delegate.GPU else Delegate.CPU).build()
+                  val options = HandLandmarker.HandLandmarkerOptions.builder()
+                      .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(1).build()
+                  return HandLandmarker.createFromOptions(this, options)
+              }
+
+              private fun detect(image: Bitmap) {
+                  try {
+                      val lm = landmarker ?: create().also { landmarker = it }
+                      val small = Bitmap.createScaledBitmap(image, 320, 320 * image.height / image.width, true)
+                      val start = SystemClock.uptimeMillis()
+                      val result = lm.detectForVideo(BitmapImageBuilder(small).build(), start)
+                      detMs = SystemClock.uptimeMillis() - start
+                      val hand = result.landmarks().firstOrNull()
+                      renderer.hand = hand?.let { h -> FloatArray(42) { if (it % 2 == 0) h[it / 2].x() else h[it / 2].y() } }
+                  } catch (e: Exception) {
+                      if (gpu) {
+                          gpu = false
+                          landmarker = null
+                      }
+                  } finally {
+                      busy = false
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  view.onResume()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  view.onPause()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/vr3d/Scene.kt << 'EOF_FILE'
+          package com.example.vr3d
+
+          import android.graphics.Bitmap
+          import android.opengl.GLES20
+          import android.opengl.GLSurfaceView
+          import android.opengl.GLUtils
+          import android.os.SystemClock
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import javax.microedition.khronos.egl.EGLConfig
+          import javax.microedition.khronos.opengles.GL10
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          class Scene : GLSurfaceView.Renderer {
+              @Volatile var frame: Bitmap? = null
+              @Volatile var hand: FloatArray? = null
+              @Volatile var fps = 0
+
+              private class Tile(var x: Float, var y: Float, val r: Float, val g: Float, val b: Float)
+
+              private val tiles = listOf(
+                  Tile(0.25f, 0.4f, 0.9f, 0.1f, 0.1f),
+                  Tile(0.5f, 0.4f, 0.55f, 0.25f, 0.85f),
+                  Tile(0.75f, 0.4f, 0.1f, 0.7f, 0.4f)
+              )
+              private val buffer = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder()).asFloatBuffer()
+              private var program = 0
+              private var texture = 0
+              private var uploaded: Bitmap? = null
+              private var width = 1
+              private var height = 1
+              private var cx = -1f
+              private var cy = -1f
+              private var vx = 0f
+              private var vy = 0f
+              private var last = 0L
+              private var pinch = false
+              private var held: Tile? = null
+              private var hover: Tile? = null
+              private var lost = 0L
+              private var count = 0
+              private var countStart = 0L
+
+              private fun shader(type: Int, code: String): Int {
+                  val s = GLES20.glCreateShader(type)
+                  GLES20.glShaderSource(s, code)
+                  GLES20.glCompileShader(s)
+                  return s
+              }
+
+              override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                  program = GLES20.glCreateProgram()
+                  GLES20.glAttachShader(program, shader(GLES20.GL_VERTEX_SHADER,
+                      "attribute vec2 p; attribute vec2 t; uniform vec2 size; varying vec2 uv;" +
+                      "void main(){ uv=t; gl_Position=vec4(p.x/size.x*2.0-1.0, 1.0-p.y/size.y*2.0, 0.0, 1.0); }"))
+                  GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER,
+                      "precision mediump float; varying vec2 uv; uniform sampler2D tex; uniform vec4 color; uniform int mode;" +
+                      "void main(){ if(mode==0){ gl_FragColor=texture2D(tex,uv); return; }" +
+                      "if(mode==2 && distance(uv,vec2(0.5))>0.5) discard; gl_FragColor=color; }"))
+                  GLES20.glLinkProgram(program)
+                  val ids = IntArray(1)
+                  GLES20.glGenTextures(1, ids, 0)
+                  texture = ids[0]
+                  GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+                  GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                  GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                  GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                  GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                  uploaded = null
+              }
+
+              override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+                  width = w
+                  height = h
+              }
+
+              private fun quad(x0: Float, y0: Float, x1: Float, y1: Float, u0: Float, v0: Float, u1: Float, v1: Float) {
+                  buffer.position(0)
+                  buffer.put(floatArrayOf(x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1))
+                  val p = GLES20.glGetAttribLocation(program, "p")
+                  val t = GLES20.glGetAttribLocation(program, "t")
+                  buffer.position(0)
+                  GLES20.glVertexAttribPointer(p, 2, GLES20.GL_FLOAT, false, 16, buffer)
+                  buffer.position(2)
+                  GLES20.glVertexAttribPointer(t, 2, GLES20.GL_FLOAT, false, 16, buffer)
+                  GLES20.glEnableVertexAttribArray(p)
+                  GLES20.glEnableVertexAttribArray(t)
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+              }
+
+              private fun solid(x: Float, y: Float, half: Float, r: Float, g: Float, b: Float, round: Boolean) {
+                  GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "mode"), if (round) 2 else 1)
+                  GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "color"), r, g, b, 1f)
+                  quad(x - half, y - half, x + half, y + half, 0f, 0f, 1f, 1f)
+              }
+
+              // تنعيم ذكي: يثبت المؤشر وهو ساكن، ويتبع فورًا عند الحركة السريعة
+              private fun follow(tx: Float, ty: Float, dt: Float) {
+                  if (cx < 0f) {
+                      cx = tx
+                      cy = ty
+                      return
+                  }
+                  vx += ((tx - cx) / dt - vx) * 0.3f
+                  vy += ((ty - cy) / dt - vy) * 0.3f
+                  val cutoff = 2.5f + 0.02f * (abs(vx) + abs(vy))
+                  val a = 1f / (1f + 1f / (6.2832f * cutoff * dt))
+                  cx += (tx - cx) * a
+                  cy += (ty - cy) * a
+              }
+
+              override fun onDrawFrame(gl: GL10?) {
+                  val now = SystemClock.uptimeMillis()
+                  val dt = ((now - last) / 1000f).coerceIn(0.005f, 0.1f)
+                  last = now
+                  count++
+                  if (now - countStart >= 1000L) {
+                      fps = (count * 1000L / (now - countStart)).toInt()
+                      count = 0
+                      countStart = now
+                  }
+                  GLES20.glViewport(0, 0, width, height)
+                  GLES20.glClearColor(0f, 0f, 0f, 1f)
+                  GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                  val f = frame ?: return
+                  GLES20.glUseProgram(program)
+                  GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+                  if (f !== uploaded) {
+                      GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, f, 0)
+                      uploaded = f
+                  }
+
+                  val w = width / 2f
+                  val h = height.toFloat()
+                  val eyeAspect = w / h
+                  val fa = f.width.toFloat() / f.height
+                  val visX = if (fa > eyeAspect) eyeAspect / fa else 1f
+                  val visY = if (fa > eyeAspect) 1f else fa / eyeAspect
+                  val u0 = (1f - visX) / 2f
+                  val v0 = (1f - visY) / 2f
+                  fun ex(n: Float) = (n - u0) / visX * w
+                  fun ey(n: Float) = (n - v0) / visY * h
+
+                  val size = h * 0.09f
+                  val pts = hand
+                  if (pts != null) {
+                      lost = now
+                      follow(ex((pts[8] + pts[16]) / 2f), ey((pts[9] + pts[17]) / 2f), dt)
+                      val palm = hypot(ex(pts[0]) - ex(pts[18]), ey(pts[1]) - ey(pts[19]))
+                      val gap = hypot(ex(pts[8]) - ex(pts[16]), ey(pts[9]) - ey(pts[17]))
+                      val closed = gap < palm * (if (pinch) 0.6f else 0.42f)
+                      hover = tiles.lastOrNull { abs(cx - it.x * w) < size && abs(cy - it.y * h) < size }
+                      if (closed && !pinch) held = hover
+                      if (!closed) held = null
+                      pinch = closed
+                      held?.let {
+                          it.x = cx / w
+                          it.y = cy / h
+                      }
+                  } else if (now - lost > 250L) {
+                      cx = -1f
+                      pinch = false
+                      held = null
+                      hover = null
+                  }
+
+                  for (eye in 0..1) {
+                      GLES20.glViewport(eye * (width / 2), 0, width / 2, height)
+                      GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "size"), w, h)
+                      GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "mode"), 0)
+                      quad(0f, 0f, w, h, u0, v0, 1f - u0, 1f - v0)
+                      val depth = if (eye == 0) -8f else 8f
+                      for (t in tiles) {
+                          val s = if (t === held || t === hover) size * 1.2f else size
+                          solid(t.x * w + depth, t.y * h, s, t.r, t.g, t.b, false)
+                      }
+                      if (pts != null) {
+                          for (i in 0 until 21) solid(ex(pts[i * 2]), ey(pts[i * 2 + 1]), 6f, 1f, 1f, 1f, true)
+                      }
+                      if (cx >= 0f) solid(cx, cy, if (pinch) 9f else 14f, 0f, 0.9f, 1f, true)
+                  }
+              }
+          }
+          EOF_FILE
+          curl -fL -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VR3D-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
